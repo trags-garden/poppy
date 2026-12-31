@@ -33,7 +33,8 @@ from poppy.capture.lock import SESSION_END_POLL_S, SESSION_END_RETRY_S, single_f
 from poppy.capture.orchestrator import CaptureOrchestrator, CapturePlan
 from poppy.capture.policy import is_capture_enabled
 from poppy.capture.transcript import DEFAULT_PER_MESSAGE_CHARS, MIN_TURN_CHARS, Turn
-from poppy.config import load_config, resolved_consolidate_settings
+from poppy.config import PoppyConfig, load_config, resolved_consolidate_settings
+from poppy.project import project_from_cwd
 from poppy.runtime import get_engine, get_poppy_dir
 from poppy.sources import source_from_capture_host
 
@@ -52,7 +53,7 @@ def prepare(payload: dict) -> dict:
     """The prompt for the unread part of a chat, or {} when there is nothing to send."""
     session_id = payload.get("session_id")
     cfg = load_config(get_poppy_dir())
-    if not session_id or not is_capture_enabled(cfg, project=payload.get("project"), app=HERMES, host_cli=True):
+    if not session_id or not _may_capture(cfg, payload, hermes_answers=True):
         return {}
 
     turns = _read_turns(payload.get("messages"))
@@ -86,7 +87,7 @@ def store(payload: dict) -> int:
     project = payload.get("project") or None
     items = _parse(payload.get("reply"))
     # The answer took a while, so consent is checked again before anything is saved or sent.
-    if not is_capture_enabled(cfg, project=project, app=HERMES, host_cli=items is not None):
+    if not _may_capture(cfg, payload, hermes_answers=items is not None):
         return 0
 
     with single_flight(poppy_dir, session_id, retry_s=SESSION_END_RETRY_S, poll_s=SESSION_END_POLL_S) as acquired:
@@ -117,6 +118,19 @@ def store(payload: dict) -> int:
         if items is not None:
             _set_marker(poppy_dir, session_id, marker)
         return stored
+
+
+def _may_capture(cfg: PoppyConfig, payload: dict, *, hermes_answers: bool) -> bool:
+    """Whether this chat may be read, judged by every project it belongs to.
+
+    The project memories are saved under is a setting of the Hermes profile, and the
+    chat may have been held in the folder of another project that is switched off.
+    """
+    folders = [folder for folder in payload.get("folders") or [] if folder]
+    if not folders and cfg.disabled_projects:
+        return False  # it could have been held in a project that is switched off
+    projects = {payload.get("project") or None, *map(project_from_cwd, folders)}
+    return all(is_capture_enabled(cfg, project=name, app=HERMES, host_cli=hermes_answers) for name in projects)
 
 
 def _parse(reply: object) -> list[dict[str, str]] | None:

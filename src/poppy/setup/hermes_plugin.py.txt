@@ -91,6 +91,19 @@ def _read_default_project(hermes_home: Any) -> str:
     return Path(value.strip()).name
 
 
+def _working_folder() -> str:
+    """The folder this chat works in, or "" when Hermes cannot tell."""
+    try:
+        try:
+            from agent.runtime_cwd import resolve_agent_cwd
+        except ImportError:  # an older Hermes
+            return os.environ.get("TERMINAL_CWD") or os.getcwd()
+        return str(resolve_agent_cwd())
+    except Exception as e:
+        logger.debug("Poppy could not find the working folder: %s", e)
+        return ""
+
+
 def _plain_text(content: Any) -> str:
     """The text of a message, without images and other attachments."""
     if isinstance(content, str):
@@ -253,6 +266,7 @@ class PoppyMemoryProvider(MemoryProvider):
         self._parent_session_id = ""
         self._project = ""
         self._is_chat = False
+        self._folder = ""
         # What this chat already saved, so that its end does not save it again in other words.
         self._saved: List[str] = []
 
@@ -277,6 +291,7 @@ class PoppyMemoryProvider(MemoryProvider):
     def initialize(self, session_id: str, **kwargs) -> None:
         self._session_id = session_id
         self._project = _read_default_project(kwargs.get("hermes_home"))
+        self._folder = _working_folder()
         # Scheduled jobs and subagents are not chats with a person.
         self._is_chat = kwargs.get("agent_context", "primary") == "primary"
 
@@ -319,8 +334,12 @@ class PoppyMemoryProvider(MemoryProvider):
         """Save what is worth keeping from a chat that ended or is about to be shortened."""
         if not self._is_chat or not self._session_id:
             return
+        # Poppy leaves chats alone that were held in a project where saving is off. The
+        # folder can change during a chat, so where it started counts as well.
+        folders = [self._folder, _working_folder()]
         chat = {
             "session_id": self._session_id,
+            "folders": folders,
             "parent_session_id": self._parent_session_id,
             "project": self._project,
             "saved": self._saved[-_MAX_SAVED:],
@@ -344,6 +363,7 @@ class PoppyMemoryProvider(MemoryProvider):
 
         found = {
             "session_id": self._session_id,
+            "folders": folders,
             "project": self._project,
             "prompt": prepared["prompt"],
             "marker": prepared.get("marker"),

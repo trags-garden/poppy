@@ -205,9 +205,33 @@ def test_a_yes_for_hermes_does_not_turn_on_other_apps(poppy_dir: Path) -> None:
 
 def test_nothing_is_read_without_consent_or_in_a_disabled_project(poppy_dir: Path) -> None:
     update_config(poppy_dir, lambda cfg: cfg.disable_project("secret"))
-    assert _prepare(_chat(4), project="secret") == {}
+    assert _prepare(_chat(4), project="secret", folders=["/tmp"]) == {}
     _allow(poppy_dir, "pending")
     assert _prepare(_chat(4)) == {}
+
+
+@pytest.mark.parametrize("position", [0, 1])
+def test_a_chat_held_in_a_disabled_project_is_not_read(poppy_dir: Path, tmp_path: Path, position: int) -> None:
+    secret, other = tmp_path / "secret", tmp_path / "other"
+    for folder in (secret / "src", other):
+        folder.mkdir(parents=True)
+    (secret / "pyproject.toml").touch()
+    folders = [str(other), str(other)]
+    # Saved under the profile's own project, so only the folder tells.
+    prepared = _prepare(_chat(4), project="web", folders=folders)
+    update_config(poppy_dir, lambda cfg: cfg.disable_project("secret"))
+    assert _prepare(_chat(4), project="web", folders=folders) == prepared
+
+    folders[position] = str(secret / "src")
+    assert _prepare(_chat(4), project="web", folders=folders) == {}
+    assert _store(prepared, project="web", folders=folders) == 0
+    assert _memories(poppy_dir) == []
+
+
+def test_an_unknown_folder_is_not_read_while_a_project_is_disabled(poppy_dir: Path) -> None:
+    assert _prepare(_chat(4), folders=["", ""]) != {}
+    update_config(poppy_dir, lambda cfg: cfg.disable_project("secret"))
+    assert _prepare(_chat(4), folders=["", ""]) == {}
 
 
 def test_consent_taken_back_while_the_model_answers_saves_nothing(poppy_dir: Path) -> None:

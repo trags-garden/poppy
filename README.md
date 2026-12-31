@@ -315,6 +315,7 @@ for Hermes too.
 - When a chat ends, or Hermes shortens a long one, the plugin sends the part Poppy has
   not read yet to Hermes' model, in one request without tools. Chats with fewer than
   four new messages are skipped, and so are scheduled jobs and subagents.
+- A chat that starts or ends in the folder of a project you turned off is not sent.
 - To use a cheaper model for this, set `auxiliary.poppy_capture` in Hermes'
   `config.yaml`. If the request fails, Hermes applies its own fallback settings. If
   there is still no answer, the model you chose in Poppy is used, or nothing is saved.

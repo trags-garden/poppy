@@ -517,15 +517,22 @@ def _provider(module, home: Path, **kwargs):
     return provider
 
 
-def test_plugin_asks_the_hermes_model_between_the_two_commands(ending, tmp_path: Path) -> None:
+def test_plugin_asks_the_hermes_model_between_the_two_commands(ending, tmp_path: Path, monkeypatch) -> None:
     module, sent, asked = ending
     install_for_hermes(hermes_home=tmp_path, project="web")
+    folder = {"now": "/start"}
+    runtime_cwd = types.ModuleType("agent.runtime_cwd")
+    runtime_cwd.resolve_agent_cwd = lambda: Path(folder["now"])
+    monkeypatch.setitem(sys.modules, "agent.runtime_cwd", runtime_cwd)
 
-    _provider(module, tmp_path, agent_context="primary").on_session_end(CHAT)
+    provider = _provider(module, tmp_path, agent_context="primary")
+    folder["now"] = "/end"
+    provider.on_session_end(CHAT)
 
     assert [args for args, _ in sent] == [["hook", "hermes-prepare"], ["hook", "hermes-store"]]
     assert sent[0][1] == {
         "session_id": "s1",
+        "folders": ["/start", "/end"],
         "parent_session_id": "",
         "project": "web",
         "saved": [],
@@ -535,7 +542,14 @@ def test_plugin_asks_the_hermes_model_between_the_two_commands(ending, tmp_path:
             {"role": "assistant", "text": "Noted."},
         ],
     }
-    assert sent[1][1] == {"session_id": "s1", "project": "web", "prompt": "PROMPT", "marker": "m1", "reply": "[]"}
+    assert sent[1][1] == {
+        "session_id": "s1",
+        "folders": ["/start", "/end"],
+        "project": "web",
+        "prompt": "PROMPT",
+        "marker": "m1",
+        "reply": "[]",
+    }
     assert [prompt for prompt, _ in asked] == ["PROMPT"]
 
 
@@ -631,6 +645,14 @@ def test_plugin_saves_under_the_default_project_unless_one_is_named(plugin, tmp_
             thread.join(timeout=5)
 
     assert [call[call.index("--project") + 1] for call in calls] == ["web", "api", "web"]
+
+
+def test_plugin_finds_the_folder_on_an_older_hermes(ending, tmp_path: Path, monkeypatch) -> None:
+    module, sent, _ = ending
+    monkeypatch.setitem(sys.modules, "agent.runtime_cwd", None)
+    monkeypatch.setenv("TERMINAL_CWD", "/configured")
+    _provider(module, tmp_path).on_session_end(CHAT)
+    assert sent[0][1]["folders"] == ["/configured", "/configured"]
 
 
 def test_plugin_tells_poppy_what_the_chat_already_saved(ending, tmp_path: Path, monkeypatch) -> None:
