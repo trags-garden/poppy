@@ -674,12 +674,16 @@ Poppy can emit is in this table; there are no others.
 | `agent_setup` | every `poppy setup <client>` | `agent` (client name, for example `claude-code`), and `via` (`plugin`) when the Claude Code plugin was already installed |
 | `setup_completed` | once per machine, on the first `poppy setup <client>` | `agent` (client name), and `via` (`plugin`) when the Claude Code plugin was already installed |
 | `consent_granted` | once per machine, when you turn automatic capture on | `via` (`consent_cmd`, `setup_yes`, or `setup_prompt`) |
+| `daily_use` | at most once per UTC day for each combination of properties: when a memory is saved, and when Poppy gives memories back | `action` (`saved` or `returned`), `how` (`asked` for a Poppy command or MCP tool, `automatic` for automatic capture and for memories a hook matched to a prompt or a file, or `session_start` for the recent memories shown when a session opens) |
 | `consent_pending_shown` | once per machine, when the consent nudge is first shown | `channel` (`session_start` or `setup`) |
 | `first_autocapture_stored` | once per machine, the first time automatic capture stores a memory | `trigger` (`mid_session`, `post_compact`, or `session_end`) |
 | `closed_loop` | once per machine, the first time a memory captured in an earlier session is recalled back into a session | `channel` (`session_start`, `recall_prompt`, or `recall_file`), `injected_count`, `loop_count` (counts only) |
 
-The last five are one-time funnel milestones: each fires at most once per
-machine, ever, and then never again. The first four can fire repeatedly.
+`setup_completed`, `consent_granted`, `consent_pending_shown`,
+`first_autocapture_stored` and `closed_loop` are one-time funnel milestones:
+each fires at most once per machine, ever, and then never again. `cli_install`
+also fires once. `daily_use` fires at most five times a day. The rest fire every
+time.
 
 Never sent: memory content, recall query text, project names, file paths,
 session ids, config values, API keys, or anything else you type into Poppy.
@@ -698,8 +702,10 @@ nothing is sent from any of them while the question is unanswered.
 So if you only ever run Poppy through a coding agent, you never see the
 question: the agent's terminal counts as a program, not a person. Telemetry
 then stays off, and `poppy telemetry status` shows `off (not answered yet)`.
-Run a command such as `poppy stats` in a plain terminal to be asked, or answer
-directly with `poppy telemetry on` or `poppy telemetry off`.
+Instead, Poppy's SessionStart hook in Claude Code and Codex shows you one
+message, once per machine, saying that usage events are off and how to answer.
+The message is not added to the agent's context, and ignoring it leaves
+telemetry off. Answer with `poppy telemetry on` or `poppy telemetry off`.
 
 Your answer persists in `~/.poppy/config.json`, and either answer counts, so
 you are asked once. Change your mind at any time, or answer without waiting

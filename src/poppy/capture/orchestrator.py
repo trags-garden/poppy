@@ -261,4 +261,7 @@ def run_capture_worker(
             trigger = _default_trigger
         trigger(poppy_dir)
         (emit_milestone or _emit_first_autocapture)(poppy_dir, milestone)
+        from poppy import telemetry
+
+        telemetry.capture_daily_use(poppy_dir, "saved", "automatic")
     return n

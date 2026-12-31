@@ -14,6 +14,7 @@ from pathlib import Path
 
 import click
 
+from poppy import telemetry
 from poppy.engine.interface import RetrievalEngine
 from poppy.models import Filters, ScoredMemory, renderable_memory_fields
 from poppy.paths import ensure_poppy_dir
@@ -258,8 +259,6 @@ def _maybe_emit_closed_loop(poppy_dir: Path, session_id: str | None, memories: l
         loop_count = sum(1 for m in memories if _is_prior_session_autocapture(m, session_id))
         if loop_count == 0:
             return
-        from poppy import telemetry
-
         telemetry.capture_once(
             poppy_dir,
             "closed_loop",
@@ -348,8 +347,6 @@ def session_start():
             from poppy.capture.policy import CaptureStatus
 
             if banner_status is CaptureStatus.INERT_PENDING:
-                from poppy import telemetry
-
                 telemetry.capture_once(poppy_dir, "consent_pending_shown", {"channel": "session_start"})
         except Exception as exc:
             sys.stderr.write(f"poppy session-start telemetry error: {exc}\n")
@@ -378,8 +375,15 @@ def session_start():
                 # one. Only fires when the snapshot is actually injected.
                 if host != "cursor":
                     _maybe_emit_closed_loop(poppy_dir, session_id, memories, channel="session_start")
+                    telemetry.capture_daily_use(poppy_dir, "returned", "session_start")
 
-        if not sections:
+        # People who only use Poppy through their agent never meet the terminal
+        # question about usage events, so tell them here, once. Cursor has no
+        # confirmed way to show it. It goes to the person only, never into the
+        # agent's context, so the agent cannot answer on their behalf.
+        notice = None if host == "cursor" else telemetry.claim_session_notice(poppy_dir)
+
+        if not sections and not notice:
             sys.exit(0)
 
         # Cursor has no probe-verified native SessionStart context channel. Do
@@ -389,19 +393,20 @@ def session_start():
                 sys.stderr.write(f"{banner}\n")
             sys.exit(0)
 
-        envelope: dict = {
-            "hookSpecificOutput": {
+        envelope: dict = {}
+        if sections:
+            envelope["hookSpecificOutput"] = {
                 "hookEventName": "SessionStart",
                 "additionalContext": "\n\n".join(sections),
             }
-        }
         # The consent-pending nudge and INACTIVE warnings are worthless if
         # they only reach the model context — the human never sees stdout, so a
         # founder sat in consent-pending for weeks. Surface those banners through the
         # hook `systemMessage` channel so Claude Code renders them to the developer;
         # additionalContext stays as the secondary, agent-facing copy.
-        if banner and banner_user_facing:
-            envelope["systemMessage"] = banner
+        user_messages = [text for text in (banner if banner_user_facing else None, notice) if text]
+        if user_messages:
+            envelope["systemMessage"] = "\n\n".join(user_messages)
         sys.stdout.write(json.dumps(envelope))
     except Exception as exc:
         sys.stderr.write(f"poppy session-start hook error: {exc}\n")
@@ -505,6 +510,7 @@ def user_prompt_submit():
         _maybe_emit_closed_loop(
             get_poppy_dir(), payload.get("session_id"), [r.memory for r in results], channel="recall_prompt"
         )
+        telemetry.capture_daily_use(get_poppy_dir(), "returned", "automatic")
     except Exception as exc:
         sys.stderr.write(f"poppy user-prompt-submit hook error: {exc}\n")
     sys.exit(0)
@@ -572,6 +578,7 @@ def pre_tool_use():
         _maybe_emit_closed_loop(
             get_poppy_dir(), payload.get("session_id"), [r.memory for r in results], channel="recall_file"
         )
+        telemetry.capture_daily_use(get_poppy_dir(), "returned", "automatic")
     except Exception as exc:
         sys.stderr.write(f"poppy pre-tool-use hook error: {exc}\n")
     sys.exit(0)

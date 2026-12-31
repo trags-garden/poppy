@@ -323,6 +323,8 @@ def recall(
             "engine": engine.stats().engine_name,
         },
     )
+    if results:
+        telemetry.capture_daily_use(_get_poppy_dir(), "returned", "asked")
 
     if not results:
         # Distinguish "the query matched nothing" from "the filters excluded

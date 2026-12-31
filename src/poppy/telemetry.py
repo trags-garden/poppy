@@ -13,8 +13,8 @@ Enablement precedence (first match wins):
 
 Design rules:
 - One `~/.poppy/analytics.json` per machine stores `device_id`, `created_at`,
-  milestone state, and a legacy notice flag for older versions. Consent is
-  stored in config.json; the notice flag alone never enables telemetry.
+  milestone and daily-use state, and notice flags. Consent is stored in
+  config.json; a notice flag alone never enables telemetry.
 - Events use `device_id` as the PostHog `distinct_id` until the server
   aliases it to a user_id during `poppy setup trags`.
 - Event properties never contain memory content, recall query text, or
@@ -74,6 +74,7 @@ DOCUMENTED_EVENTS: frozenset[str] = frozenset(
         "closed_loop",
         "consent_granted",
         "consent_pending_shown",
+        "daily_use",
         "first_autocapture_stored",
         "memory_write",
         "recall_call",
@@ -267,6 +268,47 @@ def _a_person_is_watching() -> bool:
     if any(name.startswith(_NON_INTERACTIVE_ENV_PREFIXES) for name in os.environ):
         return False
     return _streams_are_a_terminal()
+
+
+# Set once a coding agent's session start has shown SESSION_NOTICE.
+_SESSION_NOTICE_KEY = "session_notice_shown"
+SESSION_NOTICE = (
+    "Poppy: anonymous usage events are off. They show us whether people come back to Poppy, "
+    "and never include your memories, searches or project names. "
+    "Run `poppy telemetry on` to allow them or `poppy telemetry off` to decline. "
+    "Nothing is sent unless you allow it, and this message shows once."
+)
+
+
+def claim_session_notice(poppy_dir: Path) -> str | None:
+    """Return the usage-events notice for a session start, at most once per machine.
+
+    `maybe_prompt_for_consent` only reaches people who run Poppy in their own
+    terminal. Someone who installed the Claude Code plugin, or whose agent ran
+    the setup, is never asked. This is a notice, not a question: the session
+    start hook shows it to the person, and only `poppy telemetry on|off` answers.
+
+    Returns None when an answer exists, when an override already decided, or
+    when nobody would see it (CI, or Claude Code driven through its SDK or
+    `claude -p`), which leaves the notice for a session someone is watching. The
+    latch is written before returning, and a latch that cannot be written means
+    no notice, so a read-only store never shows it every session.
+    """
+    try:
+        if os.environ.get("CI") or os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):
+            return None
+        if not is_unanswered(poppy_dir):
+            return None
+        with _lock:
+            with _analytics_file_lock(poppy_dir):
+                data = _load(poppy_dir)
+                if data.get(_SESSION_NOTICE_KEY):
+                    return None
+                data[_SESSION_NOTICE_KEY] = True
+                _save(poppy_dir, data)
+        return SESSION_NOTICE
+    except Exception:
+        return None
 
 
 def maybe_prompt_for_consent(poppy_dir: Path) -> None:
@@ -552,6 +594,55 @@ def capture_once(poppy_dir: Path, event: str, properties: dict | None = None) ->
     # capture() re-acquires _lock and re-reads analytics.json, so it must run
     # outside the lock above — threading.Lock is not reentrant.
     capture(poppy_dir, event, properties)
+    return True
+
+
+_DAILY_USE_KEY = "daily_use"
+# (action, how) pairs `daily_use` can carry. `returned` + `session_start` is the
+# recency list shown when a session opens; it is kept apart because it appears
+# whether or not the memories are relevant.
+DAILY_USE_KINDS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("saved", "asked"),
+        ("saved", "automatic"),
+        ("returned", "asked"),
+        ("returned", "automatic"),
+        ("returned", "session_start"),
+    }
+)
+
+
+def capture_daily_use(poppy_dir: Path, action: str, how: str) -> bool:
+    """Emit ``daily_use`` at most once per UTC day for each (action, how) pair.
+
+    This is what makes weekly use countable: a machine with a ``saved`` and a
+    ``returned`` in the same week both stored memories and got them back.
+    Sending it once a day, not once per call, keeps the hooks fast, because an
+    exiting process can wait up to ``_FLUSH_TIMEOUT_S`` for delivery.
+
+    Returns True if emitted. Latched before the emit and silent on every
+    failure, like :func:`capture_once`.
+    """
+    try:
+        if (action, how) not in DAILY_USE_KINDS or not is_enabled(poppy_dir):
+            return False
+        kind = f"{action}:{how}"
+        today = datetime.datetime.now(datetime.UTC).date().isoformat()
+        with _lock:
+            with _analytics_file_lock(poppy_dir):
+                data = _load(poppy_dir)
+                days = data.get(_DAILY_USE_KEY)
+                if not isinstance(days, dict):
+                    days = {}
+                if days.get(kind) == today:
+                    return False
+                days[kind] = today
+                data[_DAILY_USE_KEY] = days
+                _save(poppy_dir, data)
+    except Exception:
+        return False
+    # Outside the lock, for the same reason as in capture_once().
+    capture(poppy_dir, "daily_use", {"action": action, "how": how})
     return True
 
 
