@@ -48,7 +48,7 @@ def test_forced_env_renders_active() -> None:
 
 def test_no_project_scope_wording() -> None:
     out = _render(CaptureStatus.ACTIVE, project=None)
-    assert "all projects" in out
+    assert "5 memories saved without a project" in out
 
 
 def test_consent_pending_points_to_enable_and_never_says_zero_captured() -> None:

@@ -58,6 +58,8 @@ def _scope(project: str | None) -> str:
 
 def _memory_clause(memory_count: int, project: str | None) -> str:
     noun = "memory" if memory_count == 1 else "memories"
+    if not project:
+        return f"{memory_count} {noun} saved without a project"
     return f"{memory_count} {noun} for {_scope(project)}"
 
 

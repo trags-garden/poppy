@@ -225,6 +225,23 @@ def _multi_token_retrieve(
     return out
 
 
+def _retrieve_for_project(
+    engine: RetrievalEngine, tokens: list[str], project: str | None, limit: int
+) -> list[ScoredMemory]:
+    """Search the current project, then memories saved without a project.
+
+    Never searches other projects: someone working for one client must not be
+    handed a decision saved for another. Memories without a project ("I prefer
+    pnpm") are meant for everywhere, so they fill in when the project has no
+    match, and are the only ones used outside a known project.
+    """
+    if project:
+        results = _multi_token_retrieve(engine, tokens, Filters(project=project), limit=limit)
+        if results:
+            return results
+    return _multi_token_retrieve(engine, tokens, Filters(without_project=True), limit=limit)
+
+
 def _is_prior_session_autocapture(memory, current_session_id: str) -> bool:
     """Whether ``memory`` was auto-captured in a session other than the current one.
 
@@ -279,6 +296,8 @@ def hook():
 def session_start():
     """SessionStart hook: status banner + a recency-ranked snapshot of this project's memories.
 
+    Outside a known project, the snapshot holds only memories saved without one.
+
     Prepends a one-line trust banner: "Poppy active, N memories, M
     captured last session" when capture is running, a loud INACTIVE line when the
     install is partially broken (engine failed, no/remote-only backend), or a
@@ -325,7 +344,8 @@ def session_start():
         memories: list = []
         try:
             engine = get_fast_engine(poppy_dir)
-            filters = Filters(project=project) if project else Filters()
+            # Outside a known project, never list other projects' memories.
+            filters = Filters(project=project) if project else Filters(without_project=True)
             scoped = engine.list_all(filters=filters, limit=10_000)
             memory_count = len(scoped)
             memories = scoped[:_SESSION_START_MAX_MEMORIES]
@@ -484,15 +504,7 @@ def user_prompt_submit():
         tokens = _tokens(prompt)
         if not tokens:
             sys.exit(0)
-        # Try project-scoped first; fall back to cross-project on miss.
-        # When the user is in a project subdir we want scoped results, but
-        # when the project filter drops everything we'd rather surface
-        # globally-relevant memories than nothing.
-        results: list[ScoredMemory] = []
-        if project:
-            results = _multi_token_retrieve(engine, tokens, Filters(project=project), limit=3)
-        if not results:
-            results = _multi_token_retrieve(engine, tokens, Filters(), limit=3)
+        results = _retrieve_for_project(engine, tokens, project, limit=3)
         if not results:
             sys.exit(0)
 
@@ -549,11 +561,7 @@ def pre_tool_use():
 
         project = project_from_cwd(payload.get("cwd"))
         engine = get_fast_engine(get_poppy_dir())
-        results: list[ScoredMemory] = []
-        if project:
-            results = _multi_token_retrieve(engine, tokens, Filters(project=project), limit=3)
-        if not results:
-            results = _multi_token_retrieve(engine, tokens, Filters(), limit=3)
+        results = _retrieve_for_project(engine, tokens, project, limit=3)
         if not results:
             sys.exit(0)
 

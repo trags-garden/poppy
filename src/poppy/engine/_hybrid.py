@@ -311,6 +311,8 @@ class HybridEngine(RetrievalEngine):
             return True
         if filters.project and mem.project != filters.project:
             return False
+        if filters.without_project and mem.project:
+            return False
         if filters.memory_type and mem.memory_type != filters.memory_type:
             return False
         if filters.since and mem.created_at < filters.since:
@@ -569,6 +571,8 @@ class HybridEngine(RetrievalEngine):
             if filters.project:
                 clauses.append("project = ?")
                 params.append(filters.project)
+            if filters.without_project:
+                clauses.append("(project IS NULL OR project = '')")
             if filters.memory_type:
                 clauses.append("memory_type = ?")
                 params.append(filters.memory_type)
