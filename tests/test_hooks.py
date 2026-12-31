@@ -590,14 +590,19 @@ def test_project_from_cwd_keeps_the_folder_name_when_git_file_is_not_a_worktree(
     assert project_from_cwd(str(folder)) == "lib"
 
 
-@pytest.mark.parametrize("claim", ["own git dir", "existing worktree", "repository inside"])
+@pytest.mark.parametrize("claim", ["own git dir", "existing worktree", "repository inside", "symlink"])
 def test_project_from_cwd_ignores_a_folder_that_only_claims_to_be_a_worktree(tmp_path, claim):
     """A downloaded folder must not get another project's memories by naming it."""
     from poppy.project import project_from_cwd
 
-    main_git = _worktree(tmp_path).parent.parent / ".git"
+    worktree = _worktree(tmp_path)
+    main_git = tmp_path / "myrepo" / ".git"
     folder = tmp_path / "download"
     folder.mkdir()
+    if claim == "symlink":
+        (folder / ".git").symlink_to(worktree / ".git")
+        assert project_from_cwd(str(folder)) == "download"
+        return
     if claim == "existing worktree":
         git_dir = main_git / "worktrees" / "fix-login"
     else:

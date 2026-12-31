@@ -55,6 +55,8 @@ def _main_checkout(root: Path) -> Path | None:
     project's memories.
     """
     try:
+        if (root / ".git").is_symlink():
+            return None
         pointer = (root / ".git").read_text(encoding="utf-8").strip()
         if not pointer.startswith("gitdir:"):
             return None
