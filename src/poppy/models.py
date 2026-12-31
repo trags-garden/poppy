@@ -53,6 +53,8 @@ class Filters:
     memory_type: str | None = None
     min_confidence: float | None = None
     include_expired: bool = False
+    # Only memories saved without a project. ``project=None`` means "any project".
+    without_project: bool = False
 
 
 @dataclass

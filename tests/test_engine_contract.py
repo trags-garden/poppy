@@ -6,7 +6,7 @@ from test_engine_bloom import _FakeBiEncoder, _FakeCrossEncoder
 
 from poppy.engine.bloom import BloomEngine
 from poppy.engine.seed import SeedEngine
-from poppy.models import Memory, Source
+from poppy.models import Filters, Memory, Source
 
 
 def _memory(memory_id: str, content: str) -> Memory:
@@ -67,3 +67,19 @@ def test_retrieve_scores_rise_with_relevance(tmp_path, engine_kind):
     assert scores[0] > scores[1] > scores[2], scores
     if engine_kind == "seed":
         assert all(0.0 <= score <= 1.0 for score in scores)
+
+
+@pytest.mark.parametrize("engine_kind", ["seed", "bloom"])
+def test_without_project_filter_leaves_out_every_project(tmp_path, engine_kind):
+    db_path = tmp_path / "memories.db"
+    engine = (
+        SeedEngine(db_path=db_path)
+        if engine_kind == "seed"
+        else BloomEngine(db_path=db_path, bi_encoder=_FakeBiEncoder(), cross_encoder=_FakeCrossEncoder())
+    )
+    engine.ingest(_memory("everywhere", "python"))
+    engine.ingest(replace(_memory("scoped", "python"), project="client-a"))
+    filters = Filters(without_project=True)
+
+    assert [r.memory.id for r in engine.retrieve("python", filters=filters)] == ["everywhere"]
+    assert [m.id for m in engine.list_all(filters=filters)] == ["everywhere"]

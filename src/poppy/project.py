@@ -39,8 +39,8 @@ def project_from_cwd(cwd: str | None, max_depth: int = 6) -> str | None:
     Returns None if cwd is unset or no marker is found within ``max_depth``
     parents. Falling back to ``Path(cwd).name`` would mis-tag cases like
     ``~/code/personal`` where the basename ("personal") is not actually a
-    project — better to return None and let the caller search across all
-    projects than to bury the memory under a tag it can never be recalled by.
+    project — better to return None, which stores and looks up memories without
+    a project, than to bury the memory under a tag it can never be recalled by.
 
     The path is canonicalized (symlinks resolved) before the name is derived, so
     a repo reached through a differently-named symlink alias yields the same

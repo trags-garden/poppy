@@ -427,6 +427,8 @@ class SeedEngine(RetrievalEngine):
             if filters.project:
                 clauses.append("m.project = ?")
                 params.append(filters.project)
+            if filters.without_project:
+                clauses.append("(m.project IS NULL OR m.project = '')")
             if filters.memory_type:
                 clauses.append("m.memory_type = ?")
                 params.append(filters.memory_type)
@@ -501,6 +503,8 @@ class SeedEngine(RetrievalEngine):
             if filters.project:
                 clauses.append("project = ?")
                 params.append(filters.project)
+            if filters.without_project:
+                clauses.append("(project IS NULL OR project = '')")
             if filters.memory_type:
                 clauses.append("memory_type = ?")
                 params.append(filters.memory_type)
