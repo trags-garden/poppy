@@ -2332,8 +2332,59 @@ def setup_goose():
     _record_agent_setup("goose")
 
 
+_HERMES_CONSENT_DISCLOSURE = (
+    "\nPoppy can remember decisions and lessons from your Hermes chats so they're there next "
+    "time. To do that, when a chat ends or Hermes shortens a long one, it sends parts of that "
+    "chat to the model your Hermes uses, with your Hermes login or key. If you pay for that "
+    "model per use, each time costs one extra request. If the model gives no answer, "
+    "Poppy sends the chat to another model only if you chose one yourself. Memories stay on "
+    "your machine unless you turn on sync. Save memories from Hermes chats?"
+)
+
+
+def _set_up_hermes_capture(*, assume_yes: bool) -> None:
+    """Ask once whether the model Hermes uses may read its chats, and say what applies now."""
+    import sys
+
+    from poppy.capture import policy
+
+    config = load_config(_get_poppy_dir())
+    if policy.effective_consent(config) is policy.Consent.DENIED:
+        click.echo(
+            "\nChats are not saved: you turned automatic capture off everywhere. Run "
+            "`poppy autocapture on --global`, then this command again, to change that."
+        )
+        return
+    answer = policy.hermes_consent(config)
+    if assume_yes and answer is not policy.Consent.GRANTED:
+        click.echo(_HERMES_CONSENT_DISCLOSURE)
+        answer = policy.Consent.GRANTED
+    elif answer is policy.Consent.PENDING and sys.stdin.isatty():
+        yes = click.confirm(_HERMES_CONSENT_DISCLOSURE, default=True)
+        answer = policy.Consent.GRANTED if yes else policy.Consent.DENIED
+    update_config(config.poppy_dir, lambda current: setattr(current, "hermes_consent", answer.value))
+    click.echo(
+        {
+            policy.Consent.GRANTED: "\n✓ Memories are saved from Hermes chats when they end.",
+            policy.Consent.DENIED: (
+                "\nChats are not saved. Run `poppy setup hermes-agent --yes` if you change your mind."
+            ),
+            policy.Consent.PENDING: (
+                "\nChats are not saved until you allow it. Run `poppy setup hermes-agent` in a terminal "
+                "to answer, or add --yes."
+            ),
+        }[answer]
+    )
+
+
 @setup.command("hermes-agent")
-def setup_hermes_agent():
+@click.option(
+    "--project",
+    default=None,
+    help="Project for memories from this Hermes profile that name none. Kept for the next setup.",
+)
+@click.option("--yes", "-y", is_flag=True, help="Allow saving from Hermes chats without asking.")
+def setup_hermes_agent(project: str | None, yes: bool):
     """Install Poppy as a Hermes Agent (Nous Research) memory provider plugin.
 
     Hermes doesn't speak MCP. Instead, it loads memory providers from
@@ -2344,7 +2395,7 @@ def setup_hermes_agent():
     from poppy.setup.hermes import install_for_hermes
 
     try:
-        paths = install_for_hermes()
+        paths = install_for_hermes(project=project)
     except CorruptConfigError as exc:
         raise click.ClickException(str(exc)) from exc
     for label, path in paths.items():
@@ -2354,6 +2405,7 @@ def setup_hermes_agent():
         "to verify, then start a hermes session. It will recall relevant memories "
         "before each turn."
     )
+    _set_up_hermes_capture(assume_yes=yes)
     _record_agent_setup("hermes-agent")
 
 

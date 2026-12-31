@@ -29,6 +29,10 @@ the documented operator control and stays the top precedence — and above the
 consent branches, so a sensitive repo stays out of capture regardless of consent
 state. An allowlist mode was explicitly rejected.
 
+Hermes Agent has its own yes or no (``hermes_consent``), because the question the
+other apps ask names their tools and not the model Hermes uses, which can cost
+money per chat. Opting out globally turns Hermes off as well.
+
 Consent is tri-state and lives in config (``consent``). Legacy installs are
 migrated on load (``config.load_config``): an explicit ``consolidate-enabled
 true`` is grandfathered as granted, an explicit ``false`` becomes an opt-out, and
@@ -41,7 +45,7 @@ from __future__ import annotations
 import os
 from enum import Enum
 
-from poppy.capture.backend import ANY_APP, APPS, chosen_model, own_tool, saving_off_text
+from poppy.capture.backend import ANY_APP, APPS, HERMES, chosen_model, own_tool, saving_off_text
 from poppy.capture.health import backend_failing
 from poppy.config import PoppyConfig
 
@@ -106,6 +110,13 @@ def effective_consent(cfg: PoppyConfig) -> Consent:
     return Consent.PENDING
 
 
+def hermes_consent(cfg: PoppyConfig) -> Consent:
+    """Consent for Hermes Agent chats: its own answer, unless capture was refused everywhere."""
+    if effective_consent(cfg) is Consent.DENIED:
+        return Consent.DENIED
+    return Consent(cfg.hermes_consent)
+
+
 def evaluate(
     cfg: PoppyConfig,
     *,
@@ -147,7 +158,7 @@ def evaluate(
     if cfg.is_project_disabled(project):
         return CaptureStatus.DISABLED_PROJECT
 
-    consent = effective_consent(cfg)
+    consent = hermes_consent(cfg) if app == HERMES else effective_consent(cfg)
     if consent is Consent.PENDING:
         return CaptureStatus.INERT_PENDING
     if consent is Consent.DENIED:
@@ -217,8 +228,17 @@ _STATUS_MESSAGES = {
 }
 
 
+_HERMES_STATUS_MESSAGES = {
+    CaptureStatus.ACTIVE: "Chats are saved when they end, read by the model Hermes uses.",
+    CaptureStatus.INERT_PENDING: ("Chats are not saved until you allow it. Run `poppy setup hermes-agent` to answer."),
+    CaptureStatus.DISABLED_OPT_OUT: "Chats are not saved (you said no).",
+}
+
+
 def status_message(status: CaptureStatus, *, cfg: PoppyConfig | None = None, app: str | None = ANY_APP) -> str:
     """The status in one line. ``cfg`` lets it name what is missing from a started model choice."""
     if status is CaptureStatus.NEEDS_MODEL:
         return saving_off_text(app, cfg)
+    if app == HERMES and status in _HERMES_STATUS_MESSAGES:
+        return _HERMES_STATUS_MESSAGES[status]
     return _STATUS_MESSAGES.get(status, str(status.value))

@@ -4,7 +4,9 @@ Poppy sends parts of a chat to an AI model to find what is worth remembering.
 Only two receivers are ever allowed:
 
 1. **The app's own tool.** The command line tool of the app the chat was held
-   in, on the login the person already uses there (``APPS``).
+   in, on the login the person already uses there (``APPS``). Hermes Agent has
+   no such tool: there the Poppy plugin asks the model Hermes itself uses, from
+   inside Hermes (``capture.hermes``).
 2. **A model the person chose in Poppy**, by setting both a model and an address
    (``chosen_model``). It is used when the app's own tool is missing or fails.
 
@@ -53,6 +55,9 @@ APPS: dict[str, AppTool] = {
     "cursor": AppTool("Cursor", "cursor-agent", "/.cursor/"),
     "gemini": AppTool("Gemini", "gemini", "/.gemini/"),
 }
+
+# Hermes Agent. Not in APPS, because Poppy cannot run its model from the outside.
+HERMES = "hermes-agent"
 
 # "Is there any app this could work for?", asked by status and doctor, which are
 # not about one chat. Distinct from None, which is a chat from an unknown app.
@@ -219,6 +224,11 @@ def saving_off_text(app: str | None, cfg: PoppyConfig | None = None) -> str:
             "Nothing from your chats is sent or saved. "
             f"To turn saving on, install the tool of the app you use or {choose}."
         )
+    elif app == HERMES:
+        text = (
+            "Hermes Agent's model gave Poppy no answer it could use, and only Hermes can ask that model. "
+            f"To give Poppy a second one for such cases, {choose}."
+        )
     else:
         text = (
             "Saving is off for this chat: Poppy could not tell which app it came from. "
@@ -227,6 +237,6 @@ def saving_off_text(app: str | None, cfg: PoppyConfig | None = None) -> str:
     problem = choice_problem(cfg) if cfg is not None else None
     if problem:
         text += f" Your model choice is not finished: {problem}."
-    if app not in ("claude-code", ANY_APP) and own_tool("claude-code"):
+    if app not in ("claude-code", HERMES, ANY_APP) and own_tool("claude-code"):
         text += " Earlier versions of Poppy sent these chats to Claude Code."
     return text

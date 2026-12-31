@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `daily_use` telemetry event, for people who turned telemetry on. It records, at most once a day each, that memories were saved and that memories were given back, including through MCP lookups, automatic capture and hooks. It carries two fixed values and never any content. The README lists it with the other events.
 - If you have never answered the usage events question, Poppy now tells you once at the start of a Claude Code or Codex session that they are off and how to allow or decline them. They stay off unless you turn them on.
 - `poppy autocapture model` chooses the model that reads a chat when its app's own tool is missing or fails: a hosted model with your own key, or a local one such as Ollama. It names who will receive the text before you confirm. `poppy setup claude-code`, `cursor` and `codex` offer the same choice when it is needed.
+- **Poppy can save memories when a Hermes Agent chat ends, using the model Hermes itself uses.** Run `poppy setup hermes-agent` again to get it. Setup asks first, separately from the other apps, and nothing is sent until you say yes. `auxiliary.poppy_capture` in Hermes' `config.yaml` picks another model for it.
+- `poppy setup hermes-agent --project NAME` sets a default project for memories from a Hermes profile.
 - `poppy autocapture status` shows which app tools were found and the model you chose, and `poppy doctor` warns for each app whose chats cannot be saved.
 
 ### Changed

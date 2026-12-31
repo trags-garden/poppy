@@ -4,18 +4,26 @@ Shells out to the ``poppy`` CLI for recall/remember/forget so a hermes session
 shares ``~/.poppy/memories.db`` with Claude Code and any other client wired to
 the same Poppy install.
 
+When a chat ends, Poppy picks out what is worth remembering. The ``poppy`` CLI
+cannot use Hermes' model from the outside, so this plugin asks it in between two
+commands: ``hermes-prepare`` returns the prompt, ``hermes-store`` takes the answer.
+
 Config via environment variables (profile-scoped via each profile's .env):
   POPPY_DIR   : override the Poppy data directory (default ~/.poppy)
 
-Working directory: $HERMES_HOME/poppy/ (profile-scoped sentinel only; the
-actual data lives at $POPPY_DIR or ~/.poppy/).
+$HERMES_HOME/poppy/project holds the default project of this profile, as a name or
+the path of its folder. It is a file and not an environment variable because one
+Hermes gateway can serve several profiles. The memories themselves live at
+$POPPY_DIR or ~/.poppy/.
 """
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
+import queue
 import shutil
 import subprocess
 import threading
@@ -29,6 +37,16 @@ logger = logging.getLogger(__name__)
 
 _RECALL_TIMEOUT = 10
 _REMEMBER_TIMEOUT = 30
+# Hermes stops waiting for a closing chat after about 30 seconds, and all three
+# steps have to fit in that.
+_PREPARE_TIMEOUT = 5
+_MODEL_TIMEOUT = 18
+_STORE_TIMEOUT = 5
+_MAX_SAVED = 30
+
+# The entry under ``auxiliary`` in Hermes' config.yaml that picks another model for this.
+_MODEL_TASK = "poppy_capture"
+_model_task: Optional[str] = None
 
 _MIN_QUERY_LEN = 8
 _MIN_OUTPUT_LEN = 20
@@ -62,7 +80,62 @@ def _resolve_poppy_path() -> Optional[str]:
     return found
 
 
-def _run_poppy(args: List[str], timeout: int = _RECALL_TIMEOUT) -> dict:
+def _read_default_project(hermes_home: Any) -> str:
+    """The project this profile saves under, or "" when it has none."""
+    if not hermes_home:
+        return ""
+    try:
+        value = (Path(hermes_home) / "poppy" / "project").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return Path(value.strip()).name
+
+
+def _plain_text(content: Any) -> str:
+    """The text of a message, without images and other attachments."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts = [part.get("text") for part in content if isinstance(part, dict)]
+    return "\n".join(part for part in parts if isinstance(part, str))
+
+
+def _ask_hermes_model(prompt: str) -> Optional[str]:
+    """One answer from the model Hermes uses, without tools. None when there is none."""
+    answers: "queue.Queue[Any]" = queue.Queue()
+
+    def _ask() -> None:
+        try:
+            # Imported here: a Hermes without it still gets the rest of this plugin.
+            from agent.plugin_llm import PluginLlm
+
+            options = {"task": _model_task} if _model_task else {}
+            result = PluginLlm(plugin_id="poppy").complete(
+                [{"role": "user", "content": prompt}],
+                timeout=_MODEL_TIMEOUT,
+                purpose="pick out memories from a finished chat",
+                **options,
+            )
+            answers.put(result.text)
+        except Exception as e:
+            answers.put(e)
+
+    # Hermes may retry inside one call, so its own timeout does not bound the wait.
+    # The copied context keeps the call on this chat's profile and model.
+    context = contextvars.copy_context()
+    threading.Thread(target=context.run, args=(_ask,), daemon=True, name="poppy-capture").start()
+    try:
+        answer = answers.get(timeout=_MODEL_TIMEOUT)
+    except queue.Empty:
+        answer = TimeoutError(f"no answer after {_MODEL_TIMEOUT}s")
+    if isinstance(answer, Exception):
+        logger.warning("Poppy could not use the Hermes model to save this chat: %s", answer)
+        return None
+    return answer
+
+
+def _run_poppy(args: List[str], timeout: int = _RECALL_TIMEOUT, stdin: Optional[str] = None) -> dict:
     """Run a poppy CLI command. Returns {success, output, error}."""
     poppy_path = _resolve_poppy_path()
     if not poppy_path:
@@ -73,6 +146,7 @@ def _run_poppy(args: List[str], timeout: int = _RECALL_TIMEOUT) -> dict:
     try:
         result = subprocess.run(
             cmd,
+            input=stdin,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -135,7 +209,13 @@ REMEMBER_SCHEMA = {
                 "enum": ["fact", "decision", "preference", "lesson"],
                 "default": "fact",
             },
-            "project": {"type": "string", "description": "Optional project scope."},
+            "project": {
+                "type": "string",
+                "description": (
+                    "Project this clearly belongs to, as its repo folder name. Leave out "
+                    "when unsure; the default project of this profile is used if it has one."
+                ),
+            },
         },
         "required": ["content"],
     },
@@ -170,6 +250,11 @@ class PoppyMemoryProvider(MemoryProvider):
 
     def __init__(self):
         self._session_id = ""
+        self._parent_session_id = ""
+        self._project = ""
+        self._is_chat = False
+        # What this chat already saved, so that its end does not save it again in other words.
+        self._saved: List[str] = []
 
     @property
     def name(self) -> str:
@@ -191,6 +276,13 @@ class PoppyMemoryProvider(MemoryProvider):
 
     def initialize(self, session_id: str, **kwargs) -> None:
         self._session_id = session_id
+        self._project = _read_default_project(kwargs.get("hermes_home"))
+        # Scheduled jobs and subagents are not chats with a person.
+        self._is_chat = kwargs.get("agent_context", "primary") == "primary"
+
+    def on_session_switch(self, new_session_id: str, *, parent_session_id: str = "", **kwargs) -> None:
+        self._session_id = new_session_id
+        self._parent_session_id = parent_session_id
 
     def system_prompt_block(self) -> str:
         if not _resolve_poppy_path():
@@ -221,7 +313,45 @@ class PoppyMemoryProvider(MemoryProvider):
         """No-op: prefetch runs synchronously at turn start."""
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
-        """No-op: Poppy stores memories through its tools and mirrored memory writes."""
+        """No-op: Poppy saves through its tools, mirrored memory writes and on_session_end."""
+
+    def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
+        """Save what is worth keeping from a chat that ended or is about to be shortened."""
+        if not self._is_chat or not self._session_id:
+            return
+        chat = {
+            "session_id": self._session_id,
+            "parent_session_id": self._parent_session_id,
+            "project": self._project,
+            "saved": self._saved[-_MAX_SAVED:],
+            "messages": [
+                {"role": m["role"], "text": _plain_text(m.get("content"))}
+                for m in messages or []
+                if m.get("role") in ("user", "assistant")
+            ],
+        }
+        result = _run_poppy(["hook", "hermes-prepare"], timeout=_PREPARE_TIMEOUT, stdin=json.dumps(chat))
+        if not result["success"]:
+            logger.warning("Poppy could not read this chat: %s", result.get("error", "unknown error"))
+            return
+        try:
+            prepared = json.loads(result.get("output") or "{}")
+        except json.JSONDecodeError:
+            logger.warning("Poppy could not read this chat: unexpected output")
+            return
+        if not prepared.get("prompt"):
+            return
+
+        found = {
+            "session_id": self._session_id,
+            "project": self._project,
+            "prompt": prepared["prompt"],
+            "marker": prepared.get("marker"),
+            "reply": _ask_hermes_model(prepared["prompt"]),
+        }
+        result = _run_poppy(["hook", "hermes-store"], timeout=_STORE_TIMEOUT, stdin=json.dumps(found))
+        if not result["success"]:
+            logger.warning("Poppy could not save from this chat: %s", result.get("error", "unknown error"))
 
     def on_memory_write(self, action: str, target: str, content: str, metadata=None) -> None:
         """Mirror hermes' built-in MEMORY.md / USER.md writes into Poppy."""
@@ -231,11 +361,14 @@ class PoppyMemoryProvider(MemoryProvider):
         def _write():
             try:
                 memory_type = "preference" if target == "user" else "fact"
-                result = _run_poppy(
-                    ["remember", "--type", memory_type, "--", content[:5000]],
-                    timeout=_REMEMBER_TIMEOUT,
-                )
-                if not result["success"]:
+                cmd = ["remember", "--type", memory_type]
+                if self._project:
+                    cmd.extend(["--project", self._project])
+                cmd.extend(["--", content[:5000]])
+                result = _run_poppy(cmd, timeout=_REMEMBER_TIMEOUT)
+                if result["success"]:
+                    self._saved.append(content[:500])
+                else:
                     logger.warning("Poppy memory mirror remember failed: %s", result.get("error", "unknown error"))
             except Exception as e:
                 logger.warning("Poppy memory mirror remember failed: %s", e)
@@ -295,13 +428,15 @@ class PoppyMemoryProvider(MemoryProvider):
         if memory_type not in ("fact", "decision", "preference", "lesson"):
             memory_type = "fact"
         cmd = ["remember", "--type", memory_type]
-        if args.get("project"):
-            cmd.extend(["--project", str(args["project"])])
+        project = str(args.get("project") or "").strip() or self._project
+        if project:
+            cmd.extend(["--project", project])
         cmd.extend(["--", content[:5000]])
 
         result = _run_poppy(cmd, timeout=_REMEMBER_TIMEOUT)
         if not result["success"]:
             return tool_error(result.get("error", "Remember failed"))
+        self._saved.append(content[:500])
         return json.dumps({"result": result.get("output", "Memory stored.").strip()})
 
     def _tool_forget(self, args: dict) -> str:
@@ -327,4 +462,14 @@ class PoppyMemoryProvider(MemoryProvider):
 
 def register(ctx) -> None:
     """Register Poppy as a memory provider plugin."""
+    global _model_task
+    try:
+        ctx.register_auxiliary_task(
+            _MODEL_TASK,
+            display_name="Poppy: save memories",
+            description="Picks out what is worth remembering when a chat ends.",
+        )
+        _model_task = _MODEL_TASK
+    except Exception as e:  # an older Hermes: use its main model
+        logger.debug("Poppy could not register its own model setting: %s", e)
     ctx.register_memory_provider(PoppyMemoryProvider())

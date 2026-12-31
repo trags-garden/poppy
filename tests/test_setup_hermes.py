@@ -18,6 +18,7 @@ from click import Option
 from click.testing import CliRunner
 
 from poppy.cli.main import cli
+from poppy.config import load_config, update_config
 from poppy.setup.hermes import (
     HERMES_PLUGIN_NAME,
     HERMES_SOUL_BODY,
@@ -326,7 +327,7 @@ def plugin(plugin_module, monkeypatch: pytest.MonkeyPatch):
 
     calls: list[list[str]] = []
 
-    def fake_run_poppy(args, timeout=0):
+    def fake_run_poppy(args, timeout=0, stdin=None):
         calls.append(list(args))
         return {"success": True, "output": "ok"}
 
@@ -472,6 +473,232 @@ def test_plugin_unknown_tool_returns_error_without_running_poppy(plugin) -> None
     assert calls == []
 
 
+# ---------------------------------------------------------------------------
+# Saving when a chat ends
+# ---------------------------------------------------------------------------
+
+CHAT = [
+    {"role": "system", "content": "You are a bot."},
+    {"role": "user", "content": [{"type": "text", "text": "Use cents."}, {"type": "image_url", "image_url": {}}]},
+    {"role": "assistant", "content": None, "tool_calls": [{}]},
+    {"role": "tool", "content": "tool output"},
+    {"role": "assistant", "content": "Noted."},
+]
+
+
+@pytest.fixture
+def ending(plugin_module, monkeypatch: pytest.MonkeyPatch):
+    """A plugin whose poppy commands and Hermes model are recorded: (module, sent, asked)."""
+    sent: list[tuple[list[str], dict]] = []
+    asked: list[tuple[str, dict]] = []
+
+    def fake_run_poppy(args, timeout=0, stdin=None):
+        sent.append((list(args), json.loads(stdin)))
+        return {"success": True, "output": json.dumps({"prompt": "PROMPT", "marker": "m1"})}
+
+    class PluginLlm:
+        def __init__(self, plugin_id):
+            assert plugin_id == "poppy"
+
+        def complete(self, messages, **options):
+            asked.append((messages[0]["content"], options))
+            return types.SimpleNamespace(text="[]")
+
+    plugin_llm = types.ModuleType("agent.plugin_llm")
+    plugin_llm.PluginLlm = PluginLlm
+    monkeypatch.setitem(sys.modules, "agent.plugin_llm", plugin_llm)
+    monkeypatch.setattr(plugin_module, "_run_poppy", fake_run_poppy)
+    return plugin_module, sent, asked
+
+
+def _provider(module, home: Path, **kwargs):
+    provider = module.PoppyMemoryProvider()
+    provider.initialize("s1", hermes_home=str(home), **kwargs)
+    return provider
+
+
+def test_plugin_asks_the_hermes_model_between_the_two_commands(ending, tmp_path: Path) -> None:
+    module, sent, asked = ending
+    install_for_hermes(hermes_home=tmp_path, project="web")
+
+    _provider(module, tmp_path, agent_context="primary").on_session_end(CHAT)
+
+    assert [args for args, _ in sent] == [["hook", "hermes-prepare"], ["hook", "hermes-store"]]
+    assert sent[0][1] == {
+        "session_id": "s1",
+        "parent_session_id": "",
+        "project": "web",
+        "saved": [],
+        "messages": [
+            {"role": "user", "text": "Use cents."},
+            {"role": "assistant", "text": ""},
+            {"role": "assistant", "text": "Noted."},
+        ],
+    }
+    assert sent[1][1] == {"session_id": "s1", "project": "web", "prompt": "PROMPT", "marker": "m1", "reply": "[]"}
+    assert [prompt for prompt, _ in asked] == ["PROMPT"]
+
+
+@pytest.mark.parametrize("context", ["cron", "subagent"])
+def test_plugin_saves_nothing_from_jobs_and_subagents(ending, tmp_path: Path, context: str) -> None:
+    module, sent, asked = ending
+    _provider(module, tmp_path, agent_context=context).on_session_end(CHAT)
+    assert (sent, asked) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "result",
+    [{"success": True, "output": "{}"}, {"success": False, "error": "old poppy"}, {"success": True, "output": "?"}],
+)
+def test_plugin_does_not_ask_the_model_without_a_prompt(ending, tmp_path: Path, monkeypatch, result) -> None:
+    module, _, asked = ending
+    monkeypatch.setattr(module, "_run_poppy", lambda *a, **k: result)
+    _provider(module, tmp_path).on_session_end(CHAT)
+    assert asked == []
+
+
+def test_plugin_hands_over_no_reply_when_the_model_fails_or_hangs(ending, tmp_path: Path, monkeypatch, caplog) -> None:
+    module, sent, _ = ending
+    provider = _provider(module, tmp_path)
+    release = threading.Event()
+
+    def fail(self, messages, **options):
+        raise RuntimeError("no credentials")
+
+    def hang(self, messages, **options):
+        release.wait(5)
+
+    monkeypatch.setattr(module, "_MODEL_TIMEOUT", 0.1)
+    for complete, reason in ((fail, "no credentials"), (hang, "no answer after 0.1s")):
+        sent.clear()
+        caplog.clear()
+        monkeypatch.setattr(sys.modules["agent.plugin_llm"].PluginLlm, "complete", complete)
+        with caplog.at_level(logging.WARNING, logger=module.logger.name):
+            provider.on_session_end(CHAT)
+        assert sent[1][1]["reply"] is None
+        assert reason in caplog.text
+    release.set()
+
+
+def test_plugin_still_hands_over_the_chat_on_a_hermes_without_plugin_models(
+    ending, tmp_path: Path, monkeypatch
+) -> None:
+    module, sent, _ = ending
+    monkeypatch.setitem(sys.modules, "agent.plugin_llm", None)
+    _provider(module, tmp_path).on_session_end(CHAT)
+    assert sent[1][1]["reply"] is None
+
+
+def test_plugin_follows_the_chat_to_a_new_session_id(ending, tmp_path: Path) -> None:
+    module, sent, _ = ending
+    provider = _provider(module, tmp_path)
+    provider.on_session_switch("s2", parent_session_id="s1", reset=False, reason="compression")
+    provider.on_session_end(CHAT)
+    assert (sent[0][1]["session_id"], sent[0][1]["parent_session_id"]) == ("s2", "s1")
+
+
+def test_plugin_uses_its_own_model_setting_only_where_hermes_has_them(ending, tmp_path: Path) -> None:
+    module, _, asked = ending
+    provider = _provider(module, tmp_path)
+
+    class OldContext:
+        def register_memory_provider(self, provider):
+            pass
+
+    class Context(OldContext):
+        def register_auxiliary_task(self, key, *, display_name, description):
+            assert key == "poppy_capture"
+
+    module.register(OldContext())
+    provider.on_session_end(CHAT)
+    module.register(Context())
+    provider.on_session_end(CHAT)
+    assert [options.get("task") for _, options in asked] == [None, "poppy_capture"]
+
+
+@pytest.mark.parametrize("stored", ["web\n", "/Users/me/code/web", "/Users/me/code/web/"])
+def test_plugin_saves_under_the_default_project_unless_one_is_named(plugin, tmp_path: Path, stored: str) -> None:
+    module, calls = plugin
+    (tmp_path / "poppy").mkdir()
+    (tmp_path / "poppy" / "project").write_text(stored)
+    provider = _provider(module, tmp_path)
+
+    provider.handle_tool_call("poppy_remember", {"content": "a"})
+    provider.handle_tool_call("poppy_remember", {"content": "b", "project": "api"})
+    provider.on_memory_write("add", "memory", "c")
+    for thread in threading.enumerate():
+        if thread.name == "poppy-memwrite":
+            thread.join(timeout=5)
+
+    assert [call[call.index("--project") + 1] for call in calls] == ["web", "api", "web"]
+
+
+def test_plugin_tells_poppy_what_the_chat_already_saved(ending, tmp_path: Path, monkeypatch) -> None:
+    module, sent, _ = ending
+    record = module._run_poppy
+    provider = _provider(module, tmp_path)
+    monkeypatch.setattr(module, "_run_poppy", lambda *a, **k: {"success": False, "error": "locked"})
+    provider.handle_tool_call("poppy_remember", {"content": "not saved"})
+    monkeypatch.setattr(module, "_run_poppy", lambda *a, **k: {"success": True, "output": "ok"})
+    provider.handle_tool_call("poppy_remember", {"content": "saved"})
+    monkeypatch.setattr(module, "_run_poppy", record)
+    provider.on_session_end(CHAT)
+    assert sent[0][1]["saved"] == ["saved"]
+
+
+def test_setup_keeps_the_default_project_until_another_is_given(tmp_path: Path) -> None:
+    stored = tmp_path / "poppy" / "project"
+    install_for_hermes(hermes_home=tmp_path)
+    assert not stored.exists()
+    install_for_hermes(hermes_home=tmp_path, project="web")
+    install_for_hermes(hermes_home=tmp_path)
+    assert stored.read_text() == "web\n"
+
+
+@pytest.fixture
+def hermes_setup_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Run `poppy setup hermes-agent` against throwaway folders. Returns run(*args, tty=, input=)."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.setenv("POPPY_DIR", str(tmp_path / "poppy"))
+
+    def run(*args: str, tty: bool = False, input: str | None = None):
+        monkeypatch.setattr("click.testing._NamedTextIOWrapper.isatty", lambda _self: tty)
+        result = CliRunner().invoke(cli, ["setup", "hermes-agent", *args], input=input)
+        assert result.exit_code == 0, result.output
+        return result.output, load_config(tmp_path / "poppy")
+
+    return run
+
+
+@pytest.mark.parametrize(("answer", "consent"), [("y\n", "granted"), ("n\n", "denied")])
+def test_setup_asks_once_and_leaves_the_other_apps_alone(hermes_setup_cli, answer: str, consent: str) -> None:
+    output, config = hermes_setup_cli(tty=True, input=answer)
+    assert "the model your Hermes uses" in output
+    assert "costs one extra request" in output
+    assert (config.hermes_consent, config.consent) == (consent, "pending")
+
+    output, config = hermes_setup_cli(tty=True)
+    assert "Save memories from Hermes chats?" not in output
+    assert config.hermes_consent == consent
+
+
+def test_setup_without_a_terminal_waits_for_an_answer(hermes_setup_cli) -> None:
+    output, config = hermes_setup_cli()
+    assert "not saved until you allow it" in output
+    assert config.hermes_consent == "pending"
+
+    output, config = hermes_setup_cli("--yes")
+    assert "the model your Hermes uses" in output
+    assert config.hermes_consent == "granted"
+
+
+def test_setup_respects_a_global_opt_out(hermes_setup_cli, tmp_path: Path) -> None:
+    update_config(tmp_path / "poppy", lambda cfg: setattr(cfg, "consent", "denied"))
+    output, config = hermes_setup_cli("--yes", tty=True)
+    assert "you turned automatic capture off everywhere" in output
+    assert config.hermes_consent == "pending"
+
+
 def _manifest_hooks(manifest: str) -> list[str]:
     """Entries of the top-level ``hooks:`` list in a plugin.yaml body."""
     hooks, in_hooks = [], False
@@ -496,7 +723,7 @@ def test_plugin_manifest_hooks_are_implemented_by_the_provider(plugin, tmp_path:
 
 
 def _plugin_commands(source: str) -> list[tuple[str, set[str]]]:
-    """Extract subcommands and flags from inline lists and local argv lists,
+    """Extract subcommands (hook commands as "hook <name>") and flags from inline lists and local argv lists,
     including conditional extend/append calls before each invocation."""
     commands = []
     for func in ast.walk(ast.parse(source)):
@@ -538,16 +765,21 @@ def _plugin_commands(source: str) -> list[tuple[str, set[str]]]:
                             break
                         if element.value.startswith("--"):
                             flags.add(element.value.split("=", 1)[0])
-                commands.append((ast.literal_eval(elements[0]), flags))
+                subcommand = ast.literal_eval(elements[0])
+                if subcommand == "hook":
+                    subcommand += " " + ast.literal_eval(elements[1])
+                commands.append((subcommand, flags))
     return commands
 
 
 def _assert_plugin_cli_contract(source: str) -> None:
     for subcommand, flags in _plugin_commands(source):
-        assert subcommand in cli.commands, subcommand
+        group, _, name = subcommand.rpartition(" ")
+        commands = cli.commands[group].commands if group else cli.commands
+        assert name in commands, subcommand
         options = {
             option
-            for param in cli.commands[subcommand].params
+            for param in commands[name].params
             if isinstance(param, Option)
             for option in param.opts + param.secondary_opts
         }
@@ -558,7 +790,7 @@ def test_plugin_only_runs_registered_poppy_subcommands_and_flags(tmp_path: Path)
     install_for_hermes(hermes_home=tmp_path)
     source = (tmp_path / "plugins" / "poppy" / "__init__.py").read_text()
     subcommands = [subcommand for subcommand, _ in _plugin_commands(source)]
-    assert {"recall", "remember", "forget", "stats"} <= set(subcommands)
+    assert {"recall", "remember", "forget", "stats", "hook hermes-prepare", "hook hermes-store"} <= set(subcommands)
     _assert_plugin_cli_contract(source)
 
 
@@ -585,7 +817,7 @@ def test_setup_command_promises_only_what_the_plugin_does(tmp_path: Path, monkey
     import poppy.setup.hermes as hermes_setup
 
     real_install = hermes_setup.install_for_hermes
-    monkeypatch.setattr(hermes_setup, "install_for_hermes", lambda: real_install(hermes_home=tmp_path))
+    monkeypatch.setattr(hermes_setup, "install_for_hermes", lambda **kw: real_install(hermes_home=tmp_path, **kw))
     monkeypatch.setattr(cli_main, "_record_agent_setup", lambda client: None)
     result = CliRunner().invoke(cli, ["setup", "hermes-agent"])
     assert result.exit_code == 0, result.output
