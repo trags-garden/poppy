@@ -1733,3 +1733,72 @@ def test_cursor_precompact_skips_extraction_when_session_lock_is_held(tmp_path, 
     assert result.exit_code == 0
     assert calls == []
     assert get_watermark(tmp_path, "cursor-compact-locked") == 0
+
+
+def _record_daily_use(monkeypatch) -> list[tuple[str, str]]:
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr("poppy.telemetry.capture_daily_use", lambda _dir, action, how: calls.append((action, how)))
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("command", "fields", "how"),
+    [
+        ("session-start", {"hook_event_name": "SessionStart"}, "session_start"),
+        ("user-prompt-submit", {"prompt": "how do we use asyncpg here?"}, "automatic"),
+        ("pre-tool-use", {"tool_name": "Edit", "tool_input": {"file_path": "/x/asyncpg.py"}}, "automatic"),
+    ],
+)
+@pytest.mark.parametrize("seeded", [True, False])
+def test_hooks_count_returned_memories_only_when_some_were_shown(tmp_path, monkeypatch, command, fields, how, seeded):
+    """Any memory counts here, not only a prior-session automatic capture as in closed_loop."""
+    monkeypatch.setenv("POPPY_DIR", str(tmp_path))
+    monkeypatch.setenv("POPPY_CONSOLIDATE", "1")
+    calls = _record_daily_use(monkeypatch)
+    if seeded:
+        _seed_seed_engine(tmp_path, content="prefer asyncpg over psycopg", project="p")
+    result = CliRunner().invoke(
+        hook, [command], input=json.dumps({"cwd": str(tmp_path), "session_id": "now", **fields})
+    )
+    assert result.exit_code == 0
+    assert calls == ([("returned", how)] if seeded else [])
+
+
+def test_session_start_tells_an_unasked_person_once(tmp_path, monkeypatch):
+    """The usage events notice reaches the person only, never the agent, and shows once."""
+    from poppy.telemetry import SESSION_NOTICE
+
+    monkeypatch.setenv("POPPY_DIR", str(tmp_path))
+    for var in ("POPPY_TELEMETRY_OFF", "CI", "CLAUDE_CODE_ENTRYPOINT"):
+        monkeypatch.delenv(var, raising=False)
+    # Capture opted out and an empty store: no banner and no memories to show.
+    (tmp_path / "config.json").write_text(json.dumps({"consent": "denied"}))
+    payload = json.dumps({"cwd": str(tmp_path), "session_id": "s1", "hook_event_name": "SessionStart"})
+
+    first = CliRunner().invoke(hook, ["session-start"], input=payload)
+    second = CliRunner().invoke(hook, ["session-start"], input=payload)
+
+    assert json.loads(first.stdout) == {"systemMessage": SESSION_NOTICE}
+    assert second.stdout == ""
+
+
+def test_session_start_notice_joins_the_capture_nudge(tmp_path, monkeypatch):
+    from poppy.telemetry import SESSION_NOTICE
+
+    monkeypatch.setenv("POPPY_DIR", str(tmp_path))
+    for var in ("POPPY_TELEMETRY_OFF", "POPPY_CONSOLIDATE", "CI", "CLAUDE_CODE_ENTRYPOINT"):
+        monkeypatch.delenv(var, raising=False)
+    payload = json.dumps({"cwd": str(tmp_path), "session_id": "s1", "hook_event_name": "SessionStart"})
+    envelope = json.loads(CliRunner().invoke(hook, ["session-start"], input=payload).stdout)
+    assert "pending your consent" in envelope["systemMessage"]
+    assert envelope["systemMessage"].endswith(SESSION_NOTICE)
+    assert "telemetry" not in envelope["hookSpecificOutput"]["additionalContext"]
+
+
+def test_cursor_session_start_leaves_the_notice_unclaimed(tmp_path, monkeypatch):
+    monkeypatch.setenv("POPPY_DIR", str(tmp_path))
+    claimed: list = []
+    monkeypatch.setattr("poppy.telemetry.claim_session_notice", claimed.append)
+    payload = json.dumps({"cwd": str(tmp_path), "session_id": "s1", "cursor_version": "2.0"})
+    assert CliRunner().invoke(hook, ["session-start"], input=payload).exit_code == 0
+    assert claimed == []

@@ -508,6 +508,29 @@ async def test_handle_consolidate_emits_memory_write_per_memory(fast_server, mon
     ]
 
 
+@pytest.mark.asyncio
+async def test_mcp_tools_count_towards_daily_use(fast_server, monkeypatch):
+    """Saves and lookups that found something count; empty lookups do not."""
+    calls: list = []
+    monkeypatch.setattr("poppy.telemetry.capture_daily_use", lambda _dir, action, how: calls.append((action, how)))
+
+    await fast_server.handle_recall(query="asyncpg")
+    await fast_server.handle_recall_index(query="asyncpg")
+    await fast_server.handle_recall_full(["mem_unknown"])
+    await fast_server.handle_context()
+    assert calls == []
+
+    memory_id = (await fast_server.handle_remember(content="prefer asyncpg", memory_type="fact"))["id"]
+    assert calls == [("saved", "asked")]
+
+    calls.clear()
+    await fast_server.handle_recall(query="asyncpg")
+    await fast_server.handle_recall_index(query="asyncpg")
+    await fast_server.handle_recall_full([memory_id])
+    await fast_server.handle_context()
+    assert calls == [("returned", "asked")] * 4
+
+
 # ---------- MCP write-path provenance (source app) ----------
 
 

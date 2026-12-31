@@ -284,6 +284,17 @@ def test_recall_payload_contains_query_length_not_text(tmp_path):
     assert "very private query" not in json.dumps(props)
 
 
+def test_cli_counts_daily_use_for_a_save_and_a_recall_that_found_something(tmp_path):
+    calls: list[tuple[str, str]] = []
+    runner = CliRunner()
+    with patch("poppy.telemetry.capture_daily_use", side_effect=lambda _dir, action, how: calls.append((action, how))):
+        runner.invoke(cli, ["recall", "asyncpg"], env=_env_on(tmp_path))
+        assert calls == []
+        runner.invoke(cli, ["remember", "prefer asyncpg"], env=_env_on(tmp_path))
+        runner.invoke(cli, ["recall", "asyncpg"], env=_env_on(tmp_path))
+    assert calls == [("saved", "asked"), ("returned", "asked")]
+
+
 @pytest.mark.parametrize(("answer", "enabled"), [(True, True), (False, False)])
 def test_command_emits_only_after_affirmative_answer(tmp_path, interactive, answer, enabled):
     from poppy import telemetry

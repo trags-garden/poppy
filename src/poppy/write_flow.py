@@ -41,7 +41,7 @@ def make_memory_id() -> str:
 
 
 def _emit_memory_write(poppy_dir: Path, memory: Memory) -> None:
-    """Emit the ``memory_write`` telemetry event for a successful write.
+    """Emit the ``memory_write`` telemetry event for a successful write, and the day's ``daily_use``.
 
     Opt-out and offline-safety are handled inside ``telemetry.capture``.
     It never raises or blocks. Same event name and properties
@@ -58,6 +58,7 @@ def _emit_memory_write(poppy_dir: Path, memory: Memory) -> None:
         "memory_write",
         {"memory_type": memory.memory_type, "has_project": memory.project is not None, "source": source},
     )
+    telemetry.capture_daily_use(poppy_dir, "saved", "asked")
 
 
 def _trigger_autosync(poppy_dir: Path) -> None:

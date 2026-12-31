@@ -670,3 +670,113 @@ def test_sdk_exit_hook_is_unregistered(tmp_path: Path, telemetry_on, fresh_clien
         telemetry.capture(tmp_path, "cli_remember")
     client = telemetry._state["client"]
     unregister.assert_called_once_with(client.join)
+
+
+def _daily_use_worker(poppy_dir: str, barrier, results) -> None:
+    """Call capture_daily_use concurrently without initializing the PostHog client."""
+    import os
+
+    from poppy import telemetry as worker_telemetry
+
+    os.environ.pop("POPPY_TELEMETRY_OFF", None)
+    worker_telemetry.capture = lambda *_args, **_kwargs: None
+    barrier.wait()
+    results.put(worker_telemetry.capture_daily_use(Path(poppy_dir), "saved", "asked"))
+
+
+def _freeze_day(monkeypatch: pytest.MonkeyPatch, day: str) -> None:
+    import datetime as real
+
+    class _Frozen(real.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return real.datetime.fromisoformat(f"{day}T12:00:00+00:00")
+
+    monkeypatch.setattr(telemetry.datetime, "datetime", _Frozen)
+
+
+def test_daily_use_is_sent_once_a_day_per_kind(
+    tmp_path: Path, telemetry_on, fresh_client_state, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with patch("posthog.Posthog", FakeClient):
+        _freeze_day(monkeypatch, "2027-02-01")
+        assert telemetry.capture_daily_use(tmp_path, "saved", "automatic") is True
+        assert telemetry.capture_daily_use(tmp_path, "saved", "automatic") is False
+        assert telemetry.capture_daily_use(tmp_path, "returned", "automatic") is True
+        _freeze_day(monkeypatch, "2027-02-02")
+        assert telemetry.capture_daily_use(tmp_path, "saved", "automatic") is True
+
+    sent = [props for event, _, props in FakeClient.instances[0].captured if event == "daily_use"]
+    assert sent == [
+        {"action": "saved", "how": "automatic"},
+        {"action": "returned", "how": "automatic"},
+        {"action": "saved", "how": "automatic"},
+    ]
+
+
+def test_daily_use_is_sent_once_across_processes(tmp_path: Path, telemetry_on) -> None:
+    context = multiprocessing.get_context("spawn")
+    barrier = context.Barrier(2)
+    results = context.Queue()
+    processes = [context.Process(target=_daily_use_worker, args=(str(tmp_path), barrier, results)) for _ in range(2)]
+    for process in processes:
+        process.start()
+    outcomes = [results.get(timeout=30) for _ in processes]
+    for process in processes:
+        process.join(timeout=30)
+    assert sorted(outcomes) == [False, True]
+
+
+def test_daily_use_rejects_values_outside_the_fixed_set(tmp_path: Path, telemetry_on) -> None:
+    with patch.object(telemetry, "capture") as capture:
+        assert telemetry.capture_daily_use(tmp_path, "saved", "my-secret-project") is False
+    capture.assert_not_called()
+
+
+@pytest.mark.parametrize("answer", [None, False])
+def test_daily_use_writes_and_sends_nothing_without_a_yes(tmp_path: Path, telemetry_allowed, answer) -> None:
+    if answer is not None:
+        telemetry.set_enabled(tmp_path, answer)
+    before = sorted((p.name, p.read_bytes()) for p in tmp_path.iterdir())
+    with patch.object(telemetry, "capture") as capture:
+        assert telemetry.capture_daily_use(tmp_path, "saved", "asked") is False
+    capture.assert_not_called()
+    assert sorted((p.name, p.read_bytes()) for p in tmp_path.iterdir()) == before
+
+
+def test_session_notice_is_claimed_once_and_mints_no_id(
+    tmp_path: Path, telemetry_allowed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _scrub_agent_env(monkeypatch)
+    assert telemetry.claim_session_notice(tmp_path) == telemetry.SESSION_NOTICE
+    assert telemetry.claim_session_notice(tmp_path) is None
+    assert telemetry.is_unanswered(tmp_path)
+    assert "device_id" not in json.loads((tmp_path / "analytics.json").read_text())
+
+
+@pytest.mark.parametrize("answer", [True, False])
+def test_session_notice_is_not_shown_after_an_answer(
+    tmp_path: Path, telemetry_allowed, monkeypatch: pytest.MonkeyPatch, answer
+) -> None:
+    _scrub_agent_env(monkeypatch)
+    telemetry.set_enabled(tmp_path, answer)
+    assert telemetry.claim_session_notice(tmp_path) is None
+
+
+@pytest.mark.parametrize(("var", "value"), [("CI", "true"), ("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")])
+def test_session_notice_waits_for_a_session_someone_watches(
+    tmp_path: Path, telemetry_allowed, monkeypatch: pytest.MonkeyPatch, var, value
+) -> None:
+    _scrub_agent_env(monkeypatch)
+    monkeypatch.setenv(var, value)
+    assert telemetry.claim_session_notice(tmp_path) is None
+    monkeypatch.delenv(var)
+    assert telemetry.claim_session_notice(tmp_path) == telemetry.SESSION_NOTICE
+
+
+def test_session_notice_stays_quiet_when_it_cannot_be_latched(
+    tmp_path: Path, telemetry_allowed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _scrub_agent_env(monkeypatch)
+    with patch.object(telemetry, "_save", side_effect=OSError("read-only")):
+        assert telemetry.claim_session_notice(tmp_path) is None

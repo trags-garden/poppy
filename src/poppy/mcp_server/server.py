@@ -119,6 +119,13 @@ class PoppyMcpServer:
         """
         return _resolve_source(client_name=client_name_from_context(ctx), configured=self._source)
 
+    def _record_returned(self, memories: list) -> None:
+        """Count a lookup that found something towards today's ``daily_use``."""
+        if memories:
+            from poppy import telemetry
+
+            telemetry.capture_daily_use(self._poppy_dir, "returned", "asked")
+
     async def handle_remember(
         self,
         content: str,
@@ -290,6 +297,7 @@ class PoppyMcpServer:
             for r in results
         ]
 
+        self._record_returned(memories)
         return {"memories": memories}
 
     async def handle_recall_index(
@@ -311,6 +319,7 @@ class PoppyMcpServer:
         min_score = load_config(self._poppy_dir).recall_min_score
         if self._engine.apply_recall_score_floor:
             results = [r for r in results if r.keyword_only or clears_floor(r.score, min_score)]
+        self._record_returned(results)
         return {
             "results": [
                 {
@@ -347,6 +356,7 @@ class PoppyMcpServer:
                     "related_to": m.related_to,
                 }
             )
+        self._record_returned(memories)
         return {"memories": memories, "unknown_ids": unknown_ids}
 
     async def handle_forget(self, id: str) -> dict:
@@ -385,6 +395,7 @@ class PoppyMcpServer:
         limit = _clamp_limit(limit)
         filters = Filters(project=project)
         memories = self._engine.list_all(filters=filters, limit=limit)
+        self._record_returned(memories)
         if not memories:
             return {"context": ""}
         lines = []

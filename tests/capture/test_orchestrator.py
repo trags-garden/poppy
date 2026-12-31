@@ -295,3 +295,11 @@ def test_run_capture_worker_default_milestone_emit_latches_funnel_event(tmp_path
     run_capture_worker(lambda payload: 1, {}, milestone="post_compact", poppy_dir=tmp_path, trigger=lambda d: None)
 
     assert events == [("first_autocapture_stored", {"trigger": "post_compact"})]
+
+
+@pytest.mark.parametrize(("stored", "expected"), [(2, [("saved", "automatic")]), (0, [])])
+def test_run_capture_worker_counts_daily_use_when_stored(tmp_path: Path, monkeypatch, stored, expected):
+    calls: list = []
+    monkeypatch.setattr("poppy.telemetry.capture_daily_use", lambda _dir, action, how: calls.append((action, how)))
+    run_capture_worker(lambda payload: stored, {}, milestone="mid_session", poppy_dir=tmp_path, trigger=lambda d: None)
+    assert calls == expected
