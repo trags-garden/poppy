@@ -126,10 +126,12 @@ def _may_capture(cfg: PoppyConfig, payload: dict, *, hermes_answers: bool) -> bo
     The project memories are saved under is a setting of the Hermes profile, and the
     chat may have been held in the folder of another project that is switched off.
     """
-    folders = [folder for folder in payload.get("folders") or [] if folder]
-    if not folders and cfg.disabled_projects:
+    folders = payload.get("folders") or []
+    if cfg.disabled_projects and not (folders and all(folders)):
         return False  # it could have been held in a project that is switched off
-    projects = {payload.get("project") or None, *map(project_from_cwd, folders)}
+    # A list, not a set: a worktree's project equals the plain name of its main checkout,
+    # and a set could keep the one that no longer knows the worktree's own folder name.
+    projects = [payload.get("project") or None, *map(project_from_cwd, folders)]
     return all(is_capture_enabled(cfg, project=name, app=HERMES, host_cli=hermes_answers) for name in projects)
 
 

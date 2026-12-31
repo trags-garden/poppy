@@ -15,6 +15,7 @@ from poppy.capture.orchestrator import CaptureOutcome
 from poppy.capture.policy import CaptureStatus, evaluate
 from poppy.cli.main import cli
 from poppy.config import PoppyConfig, load_config, update_config
+from poppy.project import ProjectName
 
 ANSWER = json.dumps([{"type": "decision", "content": "Money is stored as integer cents."}])
 
@@ -228,10 +229,20 @@ def test_a_chat_held_in_a_disabled_project_is_not_read(poppy_dir: Path, tmp_path
     assert _memories(poppy_dir) == []
 
 
-def test_an_unknown_folder_is_not_read_while_a_project_is_disabled(poppy_dir: Path) -> None:
-    assert _prepare(_chat(4), folders=["", ""]) != {}
+@pytest.mark.parametrize("folders", [[], ["", ""], ["", "/other"], ["/other", ""]])
+def test_an_unknown_folder_is_not_read_while_a_project_is_disabled(poppy_dir: Path, folders: list[str]) -> None:
+    assert _prepare(_chat(4), folders=folders) != {}
     update_config(poppy_dir, lambda cfg: cfg.disable_project("secret"))
-    assert _prepare(_chat(4), folders=["", ""]) == {}
+    assert _prepare(_chat(4), folders=folders) == {}
+
+
+def test_a_worktree_switched_off_by_its_folder_name_is_not_read(poppy_dir: Path, monkeypatch) -> None:
+    worktree = ProjectName("web")
+    worktree.worktree_folder = "web-secret"
+    monkeypatch.setattr(hermes, "project_from_cwd", lambda folder: worktree)
+    update_config(poppy_dir, lambda cfg: cfg.disable_project("web-secret"))
+    # The profile saves under the main checkout, whose name equals the worktree's project.
+    assert _prepare(_chat(4), project="web", folders=["/w", "/w"]) == {}
 
 
 def test_consent_taken_back_while_the_model_answers_saves_nothing(poppy_dir: Path) -> None:
