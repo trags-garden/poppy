@@ -5,7 +5,9 @@ implemented server-side, in a separate private repository, not this one):
   id, content, memory_type, project,
   source_type, source_session_id, source_timestamp,
   confidence, related_to, expires_at, superseded_by,
-  created_at, updated_at, deleted_at
+  created_at, updated_at, deleted_at, restored_at
+
+`restored_at` is added by push, because it is not part of the memory itself.
 
 Mapping rules:
   Live Memory             → deleted_at=null, superseded_by=null
@@ -45,6 +47,11 @@ def memory_to_wire(memory: Memory) -> dict:
         "updated_at": _iso(memory.updated_at),
         "deleted_at": None,
     }
+
+
+def restore_time(row: dict) -> datetime | None:
+    """When a person last restored this memory, or ``None`` from a server that does not say."""
+    return _parse_iso(row.get("restored_at"))
 
 
 def live_version(memory: Memory) -> str:

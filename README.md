@@ -583,6 +583,13 @@ the memories that changed since the last push, and an upload that fails is
 tried again on the next push. When two devices edit the same memory, the newer
 edit wins.
 
+Forgetting is different: it wins over an edit, even a newer one. If you forget a
+memory on one device and edit it on another, it stays forgotten until someone
+restores it. An edit that never reached Trags is not thrown away: the edited
+memory goes to that device's Trash, where you can restore it for 7 days. This
+needs an up-to-date Poppy on every device. An older one can still drop its own
+forget when another device edited the memory in the meantime.
+
 On a converged store, `poppy sync run` and `poppy sync pull` may still report
 `pull: 1 live` on every run. The pull watermark is inclusive, so when the newest
 row on the server is a live memory, the pull serves it again. A push that sends
@@ -603,6 +610,11 @@ Trags is known to hold that memory, because this machine uploaded it or a pull
 saw it there, so a memory that never left your machine does not reach the
 server just because you deleted it. A deletion carries the whole memory, which
 lets another device restore it from its own Trash.
+
+Trags wipes the text of a forgotten memory 7 days after the forget reaches it,
+and keeps only the record of the deletion. After that, only a device that still
+holds the text can restore the memory, and Trash does not list a memory whose
+text is gone.
 
 Three limits apply:
 

@@ -22,6 +22,10 @@ from poppy.models import Memory, Source
 
 TTL_DAYS = 7
 
+# What Trags leaves in place of the text of a memory forgotten more than
+# TTL_DAYS ago. The record still deletes, but there is nothing left to restore.
+WIPED_CONTENT = "[redacted]"
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ui_tombstones (
     id TEXT PRIMARY KEY,
@@ -57,6 +61,13 @@ CREATE TABLE IF NOT EXISTS sync_suppressed_deletions (
     deleted_at TEXT NOT NULL,
     PRIMARY KEY (id, remote_url)
 );
+
+-- When a person last restored a memory, here or on another device. Forgetting
+-- beats any edit, so sync needs this to tell a restore from an edit.
+CREATE TABLE IF NOT EXISTS sync_restores (
+    id TEXT PRIMARY KEY,
+    restored_at TEXT NOT NULL
+);
 """
 
 # Any local write of a memory ID (a restore pulled from another device, an
@@ -80,7 +91,7 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
     of the same memory can land on the same value, so a conditional delete keyed
     on the timestamp can remove a replacement it never read. Rows written before
     the column get a token backfilled, so the conditional delete works for them
-    too.
+    too. ``kept_at`` is described on :class:`Tombstone`.
     """
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(ui_tombstones)").fetchall()}
     for name, definition in (
@@ -88,6 +99,7 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
         ("memory_expires_at", "TEXT"),
         ("token", "TEXT"),
         ("rejected_remotes", "TEXT NOT NULL DEFAULT '{}'"),
+        ("kept_at", "TEXT"),
     ):
         if name in cols:
             continue
@@ -115,6 +127,21 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
             conn.execute("UPDATE ui_tombstones SET token = lower(hex(randomblob(16))) WHERE token IS NULL")
 
 
+def stamp_after(memory: Memory) -> datetime:
+    """When a change made here happens: now, but always later than the version it changes.
+
+    That version can carry another device's clock, or the server's, and this
+    device's clock can run behind both. An edit or deletion stamped earlier than
+    what it changes would look like old news to the server.
+    """
+    return max(datetime.now(timezone.utc), utc(memory.updated_at) + timedelta(microseconds=1))
+
+
+def utc(when: datetime) -> datetime:
+    """A stored timestamp as UTC-aware. Naive ones, left by old builds, are UTC."""
+    return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+
+
 @dataclass
 class Tombstone:
     memory: Memory
@@ -125,10 +152,20 @@ class Tombstone:
     token: str | None = None
     sent_remotes: set[str] = field(default_factory=set)
     rejected_remotes: set[str] = field(default_factory=set)
+    # Set when the deletion came from another device but the text is this
+    # device's own, because the server's copy lacks it: an edit that lost to the
+    # forget, or text the server has already wiped. The restore window starts
+    # here, since the forget itself can be older than TTL_DAYS by then.
+    kept_at: datetime | None = None
 
     @property
     def expires_at(self) -> datetime:
-        return self.tombstoned_at + timedelta(days=TTL_DAYS)
+        return (self.kept_at or self.tombstoned_at) + timedelta(days=TTL_DAYS)
+
+    @property
+    def wiped(self) -> bool:
+        """The text is gone, so there is nothing to show or restore."""
+        return self.memory.content == WIPED_CONTENT
 
 
 class TombstoneStore:
@@ -219,6 +256,7 @@ class TombstoneStore:
         superseded_by: str | None = None,
         tombstoned_at: datetime | None = None,
         sent_to: str | None = None,
+        kept_at: datetime | None = None,
         connection: sqlite3.Connection | None = None,
     ) -> Tombstone:
         """Record a soft-delete.
@@ -231,11 +269,12 @@ class TombstoneStore:
         independent note another device wrote while the pull was in flight.
         Pass ``sent_to`` for a pulled deletion so creation and its
         acknowledgement are atomic; it must never be re-announced to its source.
+        Pass ``kept_at`` when a pulled deletion files this device's own text.
         Pass ``connection`` to join an engine transaction, including its rollback.
         """
         # Stored as UTC text: `purge_expired` compares this column with the
         # push watermark as strings, and one instant must have one spelling.
-        now = (tombstoned_at or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        now = (tombstoned_at or stamp_after(memory)).astimezone(timezone.utc)
         token = uuid.uuid4().hex
         conn = connection if connection is not None else self._conn
         with self._lock, write_txn(conn):
@@ -266,8 +305,8 @@ class TombstoneStore:
                 """INSERT OR REPLACE INTO ui_tombstones (
                     id, content, memory_type, project, source_type, source_session_id,
                     source_timestamp, confidence, related_to, created_at, updated_at, tombstoned_at,
-                    superseded_by, memory_expires_at, token, sent_remotes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    superseded_by, memory_expires_at, token, sent_remotes, kept_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     memory.id,
                     memory.content,
@@ -289,11 +328,32 @@ class TombstoneStore:
                     utc_iso(memory.expires_at),
                     token,
                     json.dumps(dict.fromkeys(sent_remotes, 1)),
+                    utc_iso(kept_at),
                 ),
             )
         return Tombstone(
-            memory=memory, tombstoned_at=now, superseded_by=superseded_by, token=token, sent_remotes=sent_remotes
+            memory=memory,
+            tombstoned_at=now,
+            superseded_by=superseded_by,
+            token=token,
+            sent_remotes=sent_remotes,
+            kept_at=kept_at,
         )
+
+    def note_restore(self, memory_id: str, when: datetime) -> None:
+        """Record that a person restored this memory. Never moves backwards."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO sync_restores (id, restored_at) VALUES (?, ?)
+                ON CONFLICT (id) DO UPDATE SET restored_at = MAX(restored_at, excluded.restored_at)""",
+                (memory_id, utc_iso(when)),
+            )
+
+    def restored_at(self, memory_id: str) -> datetime | None:
+        """When a person last restored this memory, or ``None`` if nobody has."""
+        with self._lock:
+            row = self._conn.execute("SELECT restored_at FROM sync_restores WHERE id = ?", (memory_id,)).fetchone()
+        return datetime.fromisoformat(row["restored_at"]) if row else None
 
     def known_ids(self, remote_url: str) -> set[str]:
         """IDs this remote is known to hold, independent of local edits/deletes."""
@@ -392,6 +452,10 @@ class TombstoneStore:
             rows = self._conn.execute("SELECT * FROM ui_tombstones ORDER BY tombstoned_at DESC").fetchall()
         return [self._row_to_tombstone(r) for r in rows]
 
+    def list_restorable(self) -> list[Tombstone]:
+        """What a person sees as Trash: every deletion that still has its text."""
+        return [ts for ts in self.list_all() if not ts.wiped]
+
     def purge_expired(
         self,
         *,
@@ -457,7 +521,8 @@ class TombstoneStore:
         if pushed_through is None:
             return 0
         current_remote = current_remote.rstrip("/") if current_remote else None
-        expired = """ui_tombstones.tombstoned_at < ? AND ui_tombstones.tombstoned_at <= ?
+        expired = """COALESCE(ui_tombstones.kept_at, ui_tombstones.tombstoned_at) < ?
+            AND ui_tombstones.tombstoned_at <= ?
             AND (? = 0 OR NOT EXISTS (
                 SELECT 1 FROM sync_remote_memories known
                 WHERE known.id = ui_tombstones.id AND (? IS NULL OR known.remote_url = ?)
@@ -519,4 +584,5 @@ class TombstoneStore:
             token=row["token"] if "token" in keys else None,
             sent_remotes=set(json.loads(row["sent_remotes"])),
             rejected_remotes=set(json.loads(row["rejected_remotes"])),
+            kept_at=datetime.fromisoformat(row["kept_at"]) if row["kept_at"] else None,
         )
