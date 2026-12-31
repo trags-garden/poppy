@@ -343,6 +343,14 @@ def test_config_set_never_ties_a_key_to_the_environments_address(run, store, mon
     assert _choice(store) == ("m", HOSTED)
 
 
+def test_config_set_works_with_only_a_model_name_in_the_environment(run, store, monkeypatch) -> None:
+    monkeypatch.setenv("POPPY_CONSOLIDATE_MODEL", "from-env")
+    assert run("config", "set", "consolidate-base-url", HOSTED).exit_code == 0
+    assert run("config", "set", "consolidate-api-key", KEY).exit_code == 0
+    chosen = chosen_model(load_config(store))
+    assert (chosen.model, chosen.base_url, chosen.api_key) == ("from-env", HOSTED, KEY)
+
+
 def test_a_key_from_the_environment_is_announced(run, store, monkeypatch) -> None:
     monkeypatch.setenv("POPPY_CONSOLIDATE_API_KEY", KEY)
     result = run("autocapture", "model", "--url", HOSTED, "--model", "m")

@@ -840,7 +840,8 @@ def config_set(key: str, value: str):
             raise click.ClickException(str(exc)) from exc
     else:
         if key in ("consolidate-base-url", CONSOLIDATE_KEY.setting) and value:
-            _refuse_when_env_decides()
+            # A model name in the environment changes neither the address nor the key.
+            _refuse_when_env_decides("POPPY_CONSOLIDATE_BASE_URL")
         before = load_config(poppy_dir)
         if key == CONSOLIDATE_KEY.setting and value and not before.consolidate_base_url:
             raise click.ClickException(
@@ -1617,16 +1618,19 @@ def _save_model_choice(config: PoppyConfig, *, url: str, model: str, key: str | 
         click.echo("Automatic capture is not on yet. Run `poppy autocapture on --global` to turn it on.")
 
 
-def _model_env_overrides() -> list[str]:
-    return [n for n in ("POPPY_CONSOLIDATE_MODEL", "POPPY_CONSOLIDATE_BASE_URL") if os.environ.get(n)]
+_MODEL_ENV = ("POPPY_CONSOLIDATE_MODEL", "POPPY_CONSOLIDATE_BASE_URL")
 
 
-def _refuse_when_env_decides() -> None:
+def _model_env_overrides(names: tuple[str, ...] = _MODEL_ENV) -> list[str]:
+    return [name for name in names if os.environ.get(name)]
+
+
+def _refuse_when_env_decides(*names: str) -> None:
     """Stop before saving an address or key that the environment would override.
 
     Chats, and the key, would go somewhere other than the place just named.
     """
-    overrides = _model_env_overrides()
+    overrides = _model_env_overrides(names or _MODEL_ENV)
     if overrides:
         raise click.ClickException(
             f"Nothing was changed: {' and '.join(overrides)} in your environment decides where chats go. "
