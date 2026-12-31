@@ -49,14 +49,23 @@ def _main_checkout(root: Path) -> Path | None:
     A linked worktree has a ``.git`` file, not a folder, that points at its
     private git directory. The ``commondir`` file there leads to the shared one.
     A submodule also has a ``.git`` file, but no ``commondir``.
+
+    The main checkout must list the worktree in return. Otherwise a downloaded
+    folder could name any repository in its ``.git`` file and be shown that
+    project's memories.
     """
     try:
         pointer = (root / ".git").read_text(encoding="utf-8").strip()
         if not pointer.startswith("gitdir:"):
             return None
-        git_dir = root / pointer.removeprefix("gitdir:").strip()
+        git_dir = Path(os.path.realpath(root / pointer.removeprefix("gitdir:").strip()))
         common = Path(os.path.realpath(git_dir / (git_dir / "commondir").read_text(encoding="utf-8").strip()))
+        listed = os.path.realpath(git_dir / (git_dir / "gitdir").read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
+        return None
+    if git_dir.parent != common / "worktrees" or listed != os.path.realpath(root / ".git"):
+        return None
+    if common.is_relative_to(os.path.realpath(root)):
         return None
     # shortcut: worktrees of a bare repository have no main checkout to be named
     # after, so each keeps its own folder name; upgrade when projects get an

@@ -590,6 +590,27 @@ def test_project_from_cwd_keeps_the_folder_name_when_git_file_is_not_a_worktree(
     assert project_from_cwd(str(folder)) == "lib"
 
 
+@pytest.mark.parametrize("claim", ["own git dir", "existing worktree", "repository inside"])
+def test_project_from_cwd_ignores_a_folder_that_only_claims_to_be_a_worktree(tmp_path, claim):
+    """A downloaded folder must not get another project's memories by naming it."""
+    from poppy.project import project_from_cwd
+
+    main_git = _worktree(tmp_path).parent.parent / ".git"
+    folder = tmp_path / "download"
+    folder.mkdir()
+    if claim == "existing worktree":
+        git_dir = main_git / "worktrees" / "fix-login"
+    else:
+        inside = folder / "myrepo" / ".git"
+        git_dir = folder / "meta" if claim == "own git dir" else inside / "worktrees" / "w"
+        git_dir.mkdir(parents=True)
+        (git_dir / "commondir").write_text(str(main_git if claim == "own git dir" else inside))
+        (git_dir / "gitdir").write_text(str(folder / ".git"))
+    (folder / ".git").write_text(f"gitdir: {git_dir}")
+
+    assert project_from_cwd(str(folder)) == "download"
+
+
 @_ALL_HOOKS
 def test_hooks_in_a_worktree_show_the_main_project_and_its_own_older_memories(tmp_path, monkeypatch, command, fields):
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
