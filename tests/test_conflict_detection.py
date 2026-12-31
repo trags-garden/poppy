@@ -23,13 +23,20 @@ from poppy.engine.seed import SeedEngine
 from poppy.models import Memory, Source
 
 
-def _mk(mid: str, content: str, *, project: str | None = "poppy", memory_type: str = "decision") -> Memory:
+def _mk(
+    mid: str,
+    content: str,
+    *,
+    project: str | None = "poppy",
+    memory_type: str = "decision",
+    source: str = "manual",
+) -> Memory:
     n = datetime.now(timezone.utc)
     return Memory(
         id=mid,
         content=content,
         memory_type=memory_type,
-        source=Source(type="manual", session_id=None, timestamp=n),
+        source=Source(type=source, session_id=None, timestamp=n),
         project=project,
         related_to=[],
         created_at=n,
@@ -82,6 +89,7 @@ def test_detect_conflicts_short_circuits_when_no_candidates(
     assert called == [], "call_llm must not run when no candidates exist"
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_detect_conflicts_filters_to_known_ids(engine: SeedEngine, monkeypatch: pytest.MonkeyPatch) -> None:
     """LLM may hallucinate ids; we drop entries that aren't actual candidates."""
     engine.ingest(_mk("a", "use all-MiniLM"))
@@ -148,8 +156,10 @@ def test_detect_conflicts_parses_backend_text(
 
     monkeypatch.setattr("poppy.consolidation.call_host_cli", host)
     monkeypatch.setattr("poppy.consolidation._http_client", client)
-    cfg = PoppyConfig(consolidate_model="test-model", consolidate_api_key="test-key")
-    conflicts = detect_conflicts(engine, _mk("new", "use bge-large"), cfg=cfg)
+    cfg = PoppyConfig(
+        consolidate_model="test-model", consolidate_base_url="https://llm.test/v1", consolidate_api_key="test-key"
+    )
+    conflicts = detect_conflicts(engine, _mk("new", "use bge-large", source="claude-code"), cfg=cfg)
 
     assert [c.memory.id for c in conflicts] == ["a"]
     assert conflicts[0].confidence == 0.9
@@ -157,6 +167,7 @@ def test_detect_conflicts_parses_backend_text(
     assert calls == {"host": ["host"], "remote": ["remote"], "fallback": ["host", "remote"]}[backend]
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_detect_conflicts_clamps_confidence(engine: SeedEngine, monkeypatch: pytest.MonkeyPatch) -> None:
     engine.ingest(_mk("a", "use all-MiniLM"))
 
@@ -169,6 +180,7 @@ def test_detect_conflicts_clamps_confidence(engine: SeedEngine, monkeypatch: pyt
     assert conflicts[0].confidence == 1.0
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_detect_conflicts_handles_invalid_confidence(engine: SeedEngine, monkeypatch: pytest.MonkeyPatch) -> None:
     engine.ingest(_mk("a", "use all-MiniLM"))
 
@@ -221,6 +233,7 @@ def test_parse_llm_response_returns_empty_on_garbage() -> None:
     assert parse_llm_response("") == []
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_remember_check_conflicts_does_not_write(
     engine: SeedEngine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -234,10 +247,9 @@ def test_remember_check_conflicts_does_not_write(
 
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
     monkeypatch.setattr("poppy.cli.main._get_engine", lambda: engine)
-    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/claude" if name == "claude" else None)
     monkeypatch.setattr(
-        "poppy.consolidation.call_host_cli",
-        lambda prompt, *, cli, **kwargs: '[{"id": "existing", "confidence": 0.9, "reason": "explicit replacement"}]',
+        "poppy.consolidation.call_openai_compat",
+        lambda prompt, **kwargs: '[{"id": "existing", "confidence": 0.9, "reason": "explicit replacement"}]',
     )
 
     runner = CliRunner()
@@ -263,6 +275,7 @@ def test_remember_check_conflicts_does_not_write(
     assert {m.id for m in all_mems} == {"existing"}
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_remember_auto_supersede_replaces_existing(
     engine: SeedEngine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

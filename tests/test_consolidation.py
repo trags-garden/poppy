@@ -40,9 +40,9 @@ CURSOR_FIXTURE = Path(__file__).parent / "fixtures" / "cursor" / "run-shell.json
 def remote_backend(monkeypatch):
     monkeypatch.setattr("poppy.consolidation.detect_host_cli", lambda _: None)
     monkeypatch.setitem(sys.modules, "openai", None)
-    for name in ("POPPY_CONSOLIDATE_MODEL", "POPPY_CONSOLIDATE_BASE_URL", "POPPY_CONSOLIDATE_API_KEY"):
-        monkeypatch.delenv(name, raising=False)
-    return PoppyConfig(consolidate_model="test-model", consolidate_api_key="test-key")
+    return PoppyConfig(
+        consolidate_model="test-model", consolidate_base_url="https://llm.test/v1", consolidate_api_key="test-key"
+    )
 
 
 def mock_endpoint(monkeypatch, respond):
@@ -79,7 +79,7 @@ class DripStream(httpx.SyncByteStream):
             yield self.chunk
 
 
-@pytest.mark.parametrize("base_url", [None, "https://llm.test/v1", "https://llm.test/prefix/v1/"])
+@pytest.mark.parametrize("base_url", ["https://llm.test/v1", "https://llm.test/prefix/v1/"])
 def test_openai_compat_uses_httpx_without_sdk(monkeypatch, remote_backend, base_url):
     requests = []
 
@@ -92,7 +92,7 @@ def test_openai_compat_uses_httpx_without_sdk(monkeypatch, remote_backend, base_
         call_openai_compat("extract", model="test-model", base_url=base_url, api_key="test-key", max_tokens=42) == "[]"
     )
     (request,) = requests
-    assert str(request.url) == (base_url or "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
+    assert str(request.url) == base_url.rstrip("/") + "/chat/completions"
     assert request.headers["Authorization"] == "Bearer test-key"
     assert json.loads(request.content) == {
         "model": "test-model",
@@ -107,12 +107,10 @@ def test_openai_compat_uses_httpx_without_sdk(monkeypatch, remote_backend, base_
     assert timeout["connect"] == 5 and timeout["pool"] == 5
 
 
-def test_openai_compat_falls_back_to_the_openai_base_url_env(monkeypatch):
-    """A shell already pointed at a compatible server keeps working unconfigured."""
-    for name in ("POPPY_CONSOLIDATE_BASE_URL", "POPPY_CONSOLIDATE_MODEL", "POPPY_CONSOLIDATE_API_KEY"):
-        monkeypatch.delenv(name, raising=False)
+def test_an_openai_address_set_for_other_programs_is_not_a_choice(monkeypatch):
+    """Only an address given to Poppy itself says where a chat may go."""
     monkeypatch.setenv("OPENAI_BASE_URL", "https://env.test/v1")
-    assert resolved_consolidate_settings(PoppyConfig()).base_url == "https://env.test/v1"
+    assert resolved_consolidate_settings(PoppyConfig()).base_url is None
     explicit = PoppyConfig(consolidate_base_url="https://config.test/v1")
     assert resolved_consolidate_settings(explicit).base_url == "https://config.test/v1"
 
@@ -204,7 +202,7 @@ def test_a_malformed_endpoint_is_a_named_failure_not_a_traceback(monkeypatch, ca
     assert str(excinfo.value) == detail
     cfg = PoppyConfig(consolidate_model="m", consolidate_api_key="test-key", consolidate_base_url=base_url)
     assert call_llm("extract", transcript_path=None, cfg=cfg) == []
-    assert f"openai-compat {detail}" in capsys.readouterr().err
+    assert "the address is not a valid http or https address" in capsys.readouterr().err
 
 
 def _unreachable_client(*, timeout_s, trust_env):  # pragma: no cover - no request should be built
@@ -564,7 +562,7 @@ def test_openai_compat_output_we_cannot_parse_does_not_mark_the_backend_healthy(
 
 @pytest.mark.parametrize("cli_is_slow", [True, False])
 def test_the_fallback_gets_what_is_left_of_the_budget(monkeypatch, capsys, remote_backend, cli_is_slow):
-    """Both backends share one budget, so a capture pass cannot outlive its lock.
+    """The tool and the chosen model share one budget, so a capture pass cannot outlive its lock.
 
     A host CLI that burns the whole budget leaves nothing to call the fallback
     with; one that fails immediately leaves almost all of it.
@@ -595,6 +593,7 @@ def test_the_fallback_gets_what_is_left_of_the_budget(monkeypatch, capsys, remot
         assert "skipped" not in stderr
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_is_enabled_respects_env(tmp_path, monkeypatch):
     monkeypatch.delenv("POPPY_CONSOLIDATE", raising=False)
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
@@ -607,7 +606,7 @@ def test_is_enabled_respects_env(tmp_path, monkeypatch):
 def test_is_enabled_respects_config(tmp_path, monkeypatch):
     monkeypatch.delenv("POPPY_CONSOLIDATE", raising=False)
     # A legacy consolidate-enabled true is grandfathered as consent, and
-    # default-on then needs a free host-CLI backend present.
+    # default-on then needs an app's own tool present.
     monkeypatch.setattr("poppy.capture.policy.host_cli_available", lambda: True)
     cfg = PoppyConfig(poppy_dir=tmp_path, consolidate_enabled=True)
     assert is_enabled(cfg) is True
@@ -664,15 +663,10 @@ def test_detect_host_cli_returns_none_when_no_cli(monkeypatch):
 
 
 @pytest.mark.parametrize("transcript_path", [None, ""])
-@pytest.mark.parametrize("cli_name", ["claude", "cursor-agent", "codex", "gemini", None])
-def test_detect_host_cli_without_transcript(monkeypatch, transcript_path, cli_name):
-    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}" if name == cli_name else None)
-    assert detect_host_cli(transcript_path) == cli_name
-
-
-def test_detect_host_cli_without_transcript_prefers_claude(monkeypatch):
-    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
-    assert detect_host_cli(None) == "claude"
+def test_detect_host_cli_without_transcript_picks_nothing(ai_tools, transcript_path):
+    """An installed tool is not a reason to send it a chat from an unknown app."""
+    ai_tools("claude", "cursor-agent", "codex", "gemini")
+    assert detect_host_cli(transcript_path) is None
 
 
 @pytest.mark.parametrize("cli_name", ["claude", "cursor-agent", "codex", "gemini"])
@@ -839,13 +833,13 @@ def test_call_host_cli_claude_still_passes_prompt_on_stdin(monkeypatch):
 def _host_cli_stub(monkeypatch, stdout: str, *, returncode: int = 0):
     """Make `claude` the detected host CLI and hand its process the given output.
 
-    Both stand-ins are bound onto ``poppy.consolidation`` itself rather than onto
-    the shared ``shutil`` / ``subprocess`` module objects, so no other importer
-    sees a stubbed PATH lookup or a stubbed process spawn.
+    Both stand-ins are bound onto the modules that use them rather than onto the
+    shared ``shutil`` / ``subprocess`` module objects, so no other importer sees
+    a stubbed PATH lookup or a stubbed process spawn.
     """
     result = SimpleNamespace(returncode=returncode, stdout=stdout, stderr="")
     monkeypatch.setattr(
-        "poppy.consolidation.shutil",
+        "poppy.capture.backend.shutil",
         SimpleNamespace(which=lambda name: f"/usr/bin/{name}" if name == "claude" else None),
     )
     monkeypatch.setattr(
@@ -891,7 +885,12 @@ def test_call_llm_never_spends_on_remote_when_host_cli_returns_empty(tmp_path, m
         "poppy.consolidation.call_openai_compat",
         lambda prompt, **kwargs: remote_calls.append(kwargs) or '[{"type": "fact", "content": "paid"}]',
     )
-    cfg = PoppyConfig(poppy_dir=tmp_path, consolidate_model="gpt-4o-mini", consolidate_api_key="sk-test")
+    cfg = PoppyConfig(
+        poppy_dir=tmp_path,
+        consolidate_model="gpt-4o-mini",
+        consolidate_base_url="https://api.openai.com/v1",
+        consolidate_api_key="sk-test",
+    )
 
     assert call_llm("extract", transcript_path="/Users/x/.claude/projects/abc/session.jsonl", cfg=cfg) == []
     assert remote_calls == []
@@ -919,7 +918,12 @@ def test_call_llm_falls_back_to_remote_when_host_array_is_unusable(tmp_path, mon
         "poppy.consolidation.call_openai_compat",
         lambda prompt, **kwargs: remote_calls.append(kwargs) or '[{"type": "decision", "content": "from remote"}]',
     )
-    cfg = PoppyConfig(poppy_dir=tmp_path, consolidate_model="gpt-4o-mini", consolidate_api_key="sk-test")
+    cfg = PoppyConfig(
+        poppy_dir=tmp_path,
+        consolidate_model="gpt-4o-mini",
+        consolidate_base_url="https://api.openai.com/v1",
+        consolidate_api_key="sk-test",
+    )
 
     items = call_llm("extract", transcript_path="/Users/x/.claude/projects/abc/session.jsonl", cfg=cfg)
     assert items == [{"type": "decision", "content": "from remote"}]
@@ -935,7 +939,12 @@ def test_call_llm_still_falls_back_to_remote_when_host_cli_fails(tmp_path, monke
         "poppy.consolidation.call_openai_compat",
         lambda prompt, **kwargs: remote_calls.append(kwargs) or '[{"type": "fact", "content": "from remote"}]',
     )
-    cfg = PoppyConfig(poppy_dir=tmp_path, consolidate_model="gpt-4o-mini", consolidate_api_key="sk-test")
+    cfg = PoppyConfig(
+        poppy_dir=tmp_path,
+        consolidate_model="gpt-4o-mini",
+        consolidate_base_url="https://api.openai.com/v1",
+        consolidate_api_key="sk-test",
+    )
 
     items = call_llm("extract", transcript_path="/Users/x/.claude/projects/abc/session.jsonl", cfg=cfg)
     assert items == [{"type": "fact", "content": "from remote"}]
@@ -969,6 +978,7 @@ def test_consolidate_compact_event_skips_without_summary(tmp_path, monkeypatch):
     assert consolidate_compact_event({"compact_summary": "x" * 100, "cwd": "/tmp/poppy"}) == 0
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_consolidate_compact_event_stores_and_is_idempotent(tmp_path, monkeypatch):
     """Stub the LLM, run twice with the same payload, expect 1 fire only."""
     monkeypatch.setenv("POPPY_CONSOLIDATE", "1")
@@ -977,7 +987,7 @@ def test_consolidate_compact_event_stores_and_is_idempotent(tmp_path, monkeypatc
     fake_items = [{"type": "decision", "content": "Use ruff for formatting."}]
     calls = {"n": 0}
 
-    def fake_call_llm(prompt, *, transcript_path, cfg):
+    def fake_call_llm(prompt, **kwargs):
         calls["n"] += 1
         return fake_items
 
@@ -996,6 +1006,7 @@ def test_consolidate_compact_event_stores_and_is_idempotent(tmp_path, monkeypatc
     assert calls["n"] == 1  # second call short-circuited before LLM
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_consolidate_compact_event_distinct_summaries_both_fire(tmp_path, monkeypatch):
     monkeypatch.setenv("POPPY_CONSOLIDATE", "1")
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
@@ -1009,7 +1020,7 @@ def test_consolidate_compact_event_distinct_summaries_both_fire(tmp_path, monkey
     ]
     calls = {"n": 0}
 
-    def fake_call_llm(prompt, *, transcript_path, cfg):
+    def fake_call_llm(prompt, **kwargs):
         out = [{"type": "fact", "content": contents[calls["n"] % len(contents)]}]
         calls["n"] += 1
         return out
@@ -1023,6 +1034,7 @@ def test_consolidate_compact_event_distinct_summaries_both_fire(tmp_path, monkey
     assert n2 == 1
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_capture_scopes_project_by_marker_not_basename(tmp_path, monkeypatch):
     """Auto-capture must scope memories with the shared marker-walking resolver,
     not the naive ``Path(cwd).name``.
@@ -1038,7 +1050,7 @@ def test_capture_scopes_project_by_marker_not_basename(tmp_path, monkeypatch):
     monkeypatch.setenv("POPPY_DIR", str(store))
     monkeypatch.setattr(
         "poppy.consolidation.call_llm",
-        lambda prompt, *, transcript_path, cfg: [{"type": "fact", "content": "The store is postgres."}],
+        lambda prompt, **kwargs: [{"type": "fact", "content": "The store is postgres."}],
     )
 
     # A bare directory with no project marker anywhere up the chain: the project
@@ -1064,13 +1076,12 @@ def test_consolidate_stop_event_stamps_source_from_host_cli(tmp_path, monkeypatc
     """A Codex session's captured memory is stamped `codex`, not `claude-code`.
 
     The bug hardcoded ``source_type="claude-code"`` at every capture site even
-    though ``detect_host_cli`` already classifies the host CLI. The transcript
-    uses Codex's rollout shape and only ``codex`` resolves on PATH, so provenance
-    must follow the real client without relying on the directory name.
+    though the transcript already says which app wrote it. It uses Codex's
+    rollout shape here, so provenance must follow the real client without relying
+    on the directory name.
     """
     monkeypatch.setenv("POPPY_CONSOLIDATE", "1")
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
-    # Only `codex` is on PATH — detect_host_cli must classify this as codex.
     monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}" if name == "codex" else None)
 
     # A real Codex rollout shape under a Codex path.
@@ -1116,7 +1127,7 @@ def test_consolidate_stop_event_stamps_source_from_host_cli(tmp_path, monkeypatc
 
     monkeypatch.setattr(
         "poppy.consolidation.call_llm",
-        lambda prompt, *, transcript_path, cfg: [{"type": "decision", "content": "Use ruff for Python formatting."}],
+        lambda prompt, **kwargs: [{"type": "decision", "content": "Use ruff for Python formatting."}],
     )
 
     # A marked project dir so project_from_cwd tags it (it returns None without a marker).

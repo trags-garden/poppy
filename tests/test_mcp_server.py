@@ -409,6 +409,7 @@ async def test_server_info_reports_poppy_version(protocol_server):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("chosen_model")
 async def test_handle_remember_check_conflicts_dry_run(fast_server, monkeypatch):
     """check_conflicts=True must return candidates and write nothing."""
     await fast_server.handle_remember(content="use all-MiniLM", memory_type="decision", project="poppy")
@@ -439,6 +440,7 @@ async def test_handle_remember_check_conflicts_dry_run(fast_server, monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("chosen_model")
 async def test_handle_remember_auto_supersede_path(fast_server, monkeypatch):
     """auto_supersede=True with a single high-confidence conflict triggers supersede."""
     first = await fast_server.handle_remember(content="use all-MiniLM", memory_type="decision", project="poppy")

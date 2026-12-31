@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from poppy.capture import journal
+from poppy.capture.backend import saving_off_text
 from poppy.capture.banner import is_user_facing_status, render_banner
 from poppy.capture.policy import CaptureStatus
 
@@ -61,18 +62,27 @@ def test_consent_pending_points_to_enable_and_never_says_zero_captured() -> None
     assert "captured last session" not in out
 
 
-def test_no_backend_is_loud_inactive() -> None:
-    out = _render(CaptureStatus.DISABLED_NO_BACKEND)
+def test_nowhere_to_send_is_loud_inactive_and_names_the_app() -> None:
+    out = _render(CaptureStatus.NEEDS_MODEL, saving_off=saving_off_text("codex"))
     assert out is not None
     assert "INACTIVE" in out
-    assert "no extraction backend" in out
+    assert "Saving from Codex is off" in out
+    assert "poppy autocapture model" in out
 
 
-def test_remote_only_is_loud_inactive() -> None:
-    out = _render(CaptureStatus.WARN_REMOTE_ONLY)
+def test_nowhere_to_send_without_an_app_still_says_how_to_choose() -> None:
+    out = _render(CaptureStatus.NEEDS_MODEL)
     assert out is not None
     assert "INACTIVE" in out
-    assert "auto-spend" in out
+    assert "poppy autocapture model" in out
+
+
+def test_a_failing_chosen_model_is_not_described_as_a_logged_out_tool() -> None:
+    out = _render(CaptureStatus.WARN_BACKEND_BROKEN, backend_cli="openai-compat")
+    assert out is not None
+    assert "the model you chose" in out
+    assert "logged in" not in out
+    assert "openai-compat" not in out
 
 
 def test_engine_failure_is_loud_inactive_regardless_of_status() -> None:
@@ -128,8 +138,8 @@ def test_last_session_count_single_record(tmp_path: Path) -> None:
 def test_user_facing_statuses_are_the_nudge_and_inactive_cases() -> None:
     # The states the human must actually see: consent nudge + INACTIVE breakage.
     assert is_user_facing_status(CaptureStatus.INERT_PENDING)
-    assert is_user_facing_status(CaptureStatus.WARN_REMOTE_ONLY)
-    assert is_user_facing_status(CaptureStatus.DISABLED_NO_BACKEND)
+    assert is_user_facing_status(CaptureStatus.NEEDS_MODEL)
+    assert is_user_facing_status(CaptureStatus.WARN_BACKEND_BROKEN)
 
 
 def test_active_and_silent_statuses_are_not_user_facing() -> None:

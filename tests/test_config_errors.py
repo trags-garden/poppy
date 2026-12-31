@@ -79,7 +79,7 @@ def test_unreadable_config_never_returns_defaults(tmp_path, monkeypatch, payload
         pytest.fail("unreadable settings must not trigger migrations")
 
     monkeypatch.setattr("poppy.config._pin_legacy_api_url", must_not_migrate)
-    monkeypatch.setattr("poppy.config._migrate_trags_key_to_keychain", must_not_migrate)
+    monkeypatch.setattr("poppy.config._migrate_key_to_keychain", must_not_migrate)
     with pytest.raises(ConfigError) as exc:
         load_config(tmp_path)
 

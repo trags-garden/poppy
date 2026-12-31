@@ -3,9 +3,9 @@
 The **Source app** is the coding agent a memory came from (the real client:
 ``claude-code``, ``cursor``, ``codex``, …), never the transport.
 This module is the seam behind that term for *reading* a session transcript into
-turns. Adding a new client's transcript support is one adapter here, not a hunt
-across ``window.py`` + ``detect_host_cli`` + hardcoded source literals — the
-direct enabler for the non-Claude-Code fast-follows.
+turns. Adding a new client's transcript support is one adapter here plus its
+entry in ``capture.backend``, not a hunt across ``window.py`` + hardcoded source
+literals — the direct enabler for the non-Claude-Code fast-follows.
 
 A **turn** is one qualifying (text-bearing) user/assistant message,
 ``{"role", "text"}``. The publish tree ships three adapters:

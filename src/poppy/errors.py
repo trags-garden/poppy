@@ -23,6 +23,10 @@ class ConfigError(ValueError, PoppyError):
         super().__init__(f"Cannot read config {str(path)!r}: {detail}; fix the file or move it aside.")
 
 
+class ConflictCheckSkipped(PoppyError):
+    """No model may compare a new memory with the saved ones, so no check ran."""
+
+
 class ModelUnavailableError(RuntimeError, PoppyError):
     """Retrieval models couldn't be loaded (e.g. offline with a cold model cache).
 

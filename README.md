@@ -101,8 +101,8 @@ that was already open does not see Poppy until you quit and reopen it.
   main project. Claude Code and Cursor use
   end-of-session and compaction backstops; Codex uses cadence-only capture.
 - **Zero-touch capture**: with your one-time consent, Poppy extracts
-  durable memories from your sessions automatically, locally, using the
-  coding-agent CLI you already have. See
+  durable memories from your sessions automatically, using the same AI tool you
+  had the session with, or a model you choose. See
   [Zero-touch capture](#zero-touch-capture).
 - **One retrieval pipeline**: hybrid search and reranking run locally, with a
   built-in keyword-only fallback when ML dependencies or models are unavailable. See [Engines](#engines).
@@ -203,8 +203,9 @@ not fail with `poppy: command not found` on every session.
    and local Poppy settings. If you use a custom `POPPY_DIR`, your data lives
    there instead.
 
-`--remove` leaves your memory store, daemon service, Trags key and capture
-consent untouched. It also keeps the `.pre-poppy.bak` backups that setup and
+`--remove` leaves your memory store, daemon service, Trags key, capture consent
+and chosen model untouched; `poppy autocapture model --clear` removes the model
+and its key. It also keeps the `.pre-poppy.bak` backups that setup and
 removal write next to each client file; delete those too if you are removing
 Poppy for good, since a backup can hold the daemon token. Use it on its own, without installation flags such as
 `--daemon`, `--hooks`, `--claude-md` or `--yes`.
@@ -219,18 +220,20 @@ lessons that would help a future session, written one sentence each.
 default but stays inert until you record a one-time consent. If you already
 had `consolidate-enabled true` set from an earlier version, that setting
 counts as your recorded consent and capture stays active with no new prompt.
-Setting `POPPY_CONSOLIDATE=1` overrides the consent check entirely and turns
-capture on regardless. The unified command reports the resolved effect plus
-the project and global layers:
+Setting `POPPY_CONSOLIDATE=1` overrides the consent check, but never chooses who
+reads your chats (see [Who reads your chats](#who-reads-your-chats)). The unified
+command reports the resolved effect, the project and global layers, and where
+chats can go:
 
 ```bash
 poppy autocapture                 # show resolved, project, and global status
 poppy autocapture on --global     # turn automatic capture on everywhere
 poppy autocapture off --global    # opt out everywhere (persists across upgrades)
+poppy autocapture model           # choose a model for chats whose own tool is missing
 ```
 
-`poppy setup claude-code` asks once on a TTY (pass `--yes` for
-non-interactive installs). Until you decide, every session start shows a
+`poppy setup claude-code`, `cursor` and `codex` ask once on a TTY (pass `--yes` to
+`poppy setup claude-code` for non-interactive installs). Until you decide, every session start shows a
 short notice and nothing runs. Opting out persists permanently; a later
 default change can never silently re-enable capture you turned off.
 
@@ -247,13 +250,58 @@ What fires when, once automatic capture is enabled globally:
 - **Around context compaction**, Claude Code consolidates the compact summary;
   Cursor flushes the live transcript at `preCompact` before compaction begins.
 
-Extraction runs through the coding-agent CLI you already use (`claude`,
-`cursor-agent`, `codex`, or `gemini`), on your existing login. That CLI sends
-the transcript excerpt to the model provider you already use, so no new third
-party sees your conversation. The store, your memories, and retrieval stay on
-your machine; retrieval runs on local ONNX models. Poppy sends nothing to Trags
-unless you turn sync on. It never auto-spends on a paid remote model: if only an
-API-key backend is configured, capture stays off and tells you why.
+### Who reads your chats
+
+To find what is worth remembering, Poppy sends parts of a conversation to an AI
+model. Only two receivers are possible:
+
+1. **The tool of the app you had the chat with**, on your existing login:
+
+   | App | Its command line tool |
+   |---|---|
+   | Claude Code | `claude` |
+   | Cursor | `cursor-agent` |
+   | Codex | `codex` |
+   | Gemini | `gemini` |
+
+2. **A model you chose yourself**, when that tool is missing or fails.
+
+Poppy never switches to another AI tool because it happens to be installed. If the
+app's own tool is missing and you have not chosen a model, nothing is sent or
+saved, and session start and `poppy doctor` say so.
+
+Choose a model with `poppy autocapture model`. It asks for a hosted model with your
+own key or a local one, names who will receive the text, and asks you to confirm.
+Any server with an OpenAI-compatible API works:
+
+```bash
+poppy autocapture model                                  # ask, or show the current choice
+poppy autocapture model --url http://localhost:11434/v1 --model qwen3:8b
+poppy autocapture model --url https://llm.example.com/v1 --model NAME --key-stdin < key.txt
+poppy autocapture model --clear                          # remove the choice and its key
+```
+
+- A server on your own machine needs no key. If an Ollama model name ends in
+  `:cloud` or `-cloud`, Ollama runs it in its cloud, so the text leaves your
+  machine; Poppy warns you before you choose one.
+- The key is stored like the Trags key: in the operating system's keychain, or in
+  `config.json` (readable only by you) when no keychain can be used. It belongs to
+  one address, so moving to another host removes it.
+- Choosing a model does not turn capture on. That still needs your consent.
+- `OPENAI_API_KEY` is used only when the address is `api.openai.com`, and
+  `OPENAI_BASE_URL` is ignored. They were set for other programs.
+
+The same rule covers conflict checks. During capture, the receiver that read the
+chat also compares new memories with the ones you have. When an agent saves a
+memory with a conflict check, the tool of its app is used, or the model you chose.
+`poppy remember` in a terminal belongs to no app, so its check uses only the model
+you chose. With neither, the check is skipped, the memory is still saved, and Poppy
+says so.
+
+The store, your memories, and retrieval stay on your machine; retrieval runs on
+local ONNX models. Poppy sends nothing to Trags unless you turn sync on.
+
+### Before a memory is written
 
 Before anything is written, a reconciler dedups each candidate against
 the store: clear duplicates are skipped, clear updates supersede the old
@@ -341,10 +389,11 @@ What is stored, all locally under `~/.poppy/`:
   Trags.
 
 Every session start prints a one-line status banner (active with counts,
-a loud INACTIVE when something is broken, or an `autocapture` consent nudge), and
-`poppy doctor` reports the full capture state. `POPPY_CONSOLIDATE=1/0`
-remains an explicit environment override in both directions; setting it to
-`1` bypasses the consent check entirely.
+a loud INACTIVE when something is broken or a chat has nowhere it may go, or an
+`autocapture` consent nudge), and `poppy doctor` reports the full capture state.
+`POPPY_CONSOLIDATE=1/0` remains an explicit environment override in both
+directions; setting it to `1` bypasses the consent check, but capture still needs
+the app's own tool or a model you chose.
 
 ## Engines
 
@@ -385,6 +434,7 @@ wait, and `poppy doctor` reports missing or outdated embeddings.
 | `poppy migrate-engine` | `--project`, `--memory-type`, `--since`, `--all`, `--dry-run` | Refresh embeddings and enriched keyword text manually. |
 | `poppy config set KEY VALUE` | | Set a config value. |
 | `poppy autocapture` | `status`, `on`, `off`, `--global`, `--project`, `--yes` | Show or change automatic capture at project or global scope. See [Zero-touch capture](#zero-touch-capture). |
+| `poppy autocapture model` | `--url`, `--model`, `--key-stdin`, `--clear` | Choose the model that reads a chat when its app's own tool is missing or fails. See [Who reads your chats](#who-reads-your-chats). |
 | `poppy consent` | `--enable`, `--disable`, `--status` | Legacy visible consent command; still works while callers migrate to `poppy autocapture`. |
 | `poppy capture` | `--off`, `--on`, `--status`, `--project` | Deprecated hidden alias for the per-project controls; still works while callers migrate. |
 | `poppy telemetry` | `status`, `on`, `off` | Show or change anonymous usage telemetry. See [Telemetry](#telemetry). |
@@ -515,8 +565,8 @@ Set `POPPY_MODEL_IDLE_S` to change the 600-second model idle-unload timeout; zer
 | `POPPY_FASTEMBED_CACHE` | Directory for downloaded embedding and reranker model files. Defaults to `$XDG_CACHE_HOME/fastembed`, or `~/.cache/fastembed`. |
 | `POPPY_AUTOSYNC_DISABLE` | Set to `1` to turn off the automatic background sync with Trags after writes. |
 | `POPPY_AUTOSYNC_DEBOUNCE` | Seconds to wait before an automatic sync so a burst of writes becomes one (default `1.0`). |
-| `POPPY_CONSOLIDATE` | `1` or `0` forces automatic capture on or off; see [Zero-touch capture](#zero-touch-capture). |
-| `POPPY_CONSOLIDATE_MODEL`, `POPPY_CONSOLIDATE_BASE_URL`, `POPPY_CONSOLIDATE_API_KEY` | Model, endpoint, and key for the OpenAI-compatible capture backend. They override `config.json`; the base URL and key fall back to `OPENAI_BASE_URL` and `OPENAI_API_KEY`. `POPPY_CONSOLIDATE_MODEL` does not apply to host-CLI backends. |
+| `POPPY_CONSOLIDATE` | `1` or `0` forces automatic capture on or off. `1` replaces consent but does not choose a receiver; see [Zero-touch capture](#zero-touch-capture). |
+| `POPPY_CONSOLIDATE_MODEL`, `POPPY_CONSOLIDATE_BASE_URL`, `POPPY_CONSOLIDATE_API_KEY` | Name, address, and key of the model you chose. They override what `poppy autocapture model` saved. Model and address are both required, and so is a key unless the server is on this machine; see [Who reads your chats](#who-reads-your-chats). |
 | `POPPY_CONSOLIDATE_MAX_ITEMS` | Most memories one capture may extract (default `5`). |
 | `POPPY_CLAUDE_DESKTOP_CONFIG` | Path to `claude_desktop_config.json` for `poppy setup claude-desktop`, instead of the platform default. |
 | `POPPY_VSCODE_MCP_CONFIG` | Path to the VS Code MCP config file for `poppy setup vscode`, instead of the user-profile default. |

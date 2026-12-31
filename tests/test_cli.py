@@ -877,24 +877,29 @@ def test_doctor_reports_capture_consent_pending(tmp_path, monkeypatch):
     ) in result.output
 
 
-def test_doctor_no_backend_hint_lists_every_supported_host_cli(tmp_path, monkeypatch):
-    monkeypatch.setattr("poppy.capture.policy.host_cli_available", lambda: False)
+def test_doctor_with_no_tool_and_no_model_names_every_supported_tool(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({"consent": "granted", "engine": "seed"}))
 
     result = CliRunner().invoke(
         cli,
         ["doctor"],
-        env={"POPPY_DIR": str(tmp_path), "CLAUDE_CONFIG_DIR": str(tmp_path / ".claude")},
+        env={
+            "POPPY_DIR": str(tmp_path),
+            "CLAUDE_CONFIG_DIR": str(tmp_path / ".claude"),
+            "CODEX_HOME": str(tmp_path / ".codex"),
+            "CURSOR_HOME": str(tmp_path / ".cursor"),
+        },
     )
 
     assert result.exit_code == 0, result.output
-    assert "install a supported host CLI (claude/cursor-agent/codex/gemini)" in result.output
+    assert "[!] auto-capture: WARN, Saving is off" in result.output
+    assert "(`claude`, `codex`, `cursor-agent`, `gemini`)" in result.output
+    # The status message already names the fix; doctor must not also append the
+    # same instruction again as a separate hint.
+    assert result.output.count("poppy autocapture model") == 1
 
 
-def test_doctor_remote_only_hint_not_doubled(tmp_path, monkeypatch):
-    """The WARN_REMOTE_ONLY status message already names the fix; doctor must
-    not also append the same instruction again as a separate hint."""
-    monkeypatch.setattr("poppy.capture.policy.host_cli_available", lambda: False)
+def test_doctor_says_what_a_started_model_choice_is_missing(tmp_path):
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
@@ -909,16 +914,18 @@ def test_doctor_remote_only_hint_not_doubled(tmp_path, monkeypatch):
     result = CliRunner().invoke(
         cli,
         ["doctor"],
-        env={"POPPY_DIR": str(tmp_path), "CLAUDE_CONFIG_DIR": str(tmp_path / ".claude")},
+        env={
+            "POPPY_DIR": str(tmp_path),
+            "CLAUDE_CONFIG_DIR": str(tmp_path / ".claude"),
+            "CODEX_HOME": str(tmp_path / ".codex"),
+            "CURSOR_HOME": str(tmp_path / ".cursor"),
+        },
     )
 
     assert result.exit_code == 0, result.output
-    assert result.output.count("Install a host CLI (claude/cursor-agent/codex/gemini)") == 1
-    assert (
-        "  [!] auto-capture: WARN, Auto-capture is INACTIVE: only a paid remote backend is "
-        "configured, so capture will not auto-spend. Install a host CLI "
-        "(claude/cursor-agent/codex/gemini) for free local capture."
-    ) in result.output
+    assert "[!] auto-capture: WARN, Saving is off" in result.output
+    assert "Your model choice is not finished: the model gpt-test has no address." in result.output
+    assert "test-key" not in result.output
 
 
 def test_doctor_lines_never_leave_a_dot_comma_artifact(tmp_path, monkeypatch):
@@ -946,10 +953,11 @@ def test_doctor_reports_last_capture(tmp_path):
     assert "3 stored for poppy" in result.output
 
 
-def test_doctor_reports_codex_hooks_and_capture_liveness(tmp_path):
+def test_doctor_reports_codex_hooks_and_capture_liveness(tmp_path, ai_tools):
     from poppy.capture import journal
     from poppy.setup.claude_code import install_codex_hooks
 
+    ai_tools("codex")
     poppy_dir = tmp_path / ".poppy"
     codex_home = tmp_path / "codex-home"
     install_codex_hooks(codex_home)
@@ -962,7 +970,7 @@ def test_doctor_reports_codex_hooks_and_capture_liveness(tmp_path):
         "POPPY_TELEMETRY_OFF": "1",
         # Force capture on so it is genuinely expected to run: the liveness WARN
         # only fires when capture is active, so a missing capture is a real fault
-        # here (deterministic, no host-CLI-on-PATH dependency).
+        # here.
         "POPPY_CONSOLIDATE": "1",
     }
     Path(env["POPPY_DIR"]).mkdir(parents=True, exist_ok=True)
@@ -1024,10 +1032,11 @@ def test_doctor_codex_changed_hooks_do_not_warn_when_capture_disabled(tmp_path):
     assert "re-trust" not in result.output
 
 
-def test_doctor_reports_cursor_hooks_account_flag_and_capture_liveness(tmp_path):
+def test_doctor_reports_cursor_hooks_account_flag_and_capture_liveness(tmp_path, ai_tools):
     from poppy.capture import journal
     from poppy.setup.claude_code import install_cursor_hooks
 
+    ai_tools("cursor-agent")
     poppy_dir = tmp_path / ".poppy"
     cursor_home = tmp_path / "cursor-home"
     install_cursor_hooks(cursor_home)
@@ -1041,7 +1050,7 @@ def test_doctor_reports_cursor_hooks_account_flag_and_capture_liveness(tmp_path)
         "POPPY_TELEMETRY_OFF": "1",
         # Force capture on so it is genuinely expected to run: the liveness WARN
         # only fires when capture is active, so a missing capture is a real fault
-        # here (deterministic, no host-CLI-on-PATH dependency).
+        # here.
         "POPPY_CONSOLIDATE": "1",
     }
     Path(env["POPPY_DIR"]).mkdir(parents=True, exist_ok=True)

@@ -50,8 +50,10 @@ from difflib import SequenceMatcher
 from enum import Enum
 from pathlib import Path
 
+from poppy.capture import backend
 from poppy.config import PoppyConfig
 from poppy.engine.interface import RetrievalEngine
+from poppy.errors import ConflictCheckSkipped
 from poppy.lifecycle import supersede_memory
 from poppy.models import Filters, Memory
 
@@ -216,12 +218,14 @@ def _verdict_from_candidates(
     candidates: list[Candidate],
     *,
     cfg: PoppyConfig,
+    app: str | None,
 ) -> list[Conflict]:
     """Run pre-fetched candidates through the consolidation LLM and parse verdicts.
 
     Split out from ``detect_conflicts`` so the reconciler can reuse the neighbours
     it already fetched for the lexical prefilter — one ``engine.retrieve`` pass
-    per candidate instead of two. Returns [] if there are no candidates or the
+    per candidate instead of two. ``app`` picks the tool that judges: the same
+    one that read the chat. Returns [] if there are no candidates or the
     LLM returns nothing parseable. Does not write.
     """
     if not candidates:
@@ -244,6 +248,7 @@ def _verdict_from_candidates(
         prompt,
         transcript_path=None,
         cfg=cfg,
+        app=app,
         parser=parse_llm_response,
         host_timeout_s=CONFLICT_LLM_TIMEOUT_S,
         record_health=False,
@@ -285,9 +290,19 @@ def detect_conflicts(
     The reconciler's own ``decide`` does not call this — it reuses the neighbours
     it already fetched (see ``_verdict_from_candidates``) to avoid a second
     retrieval.
+
+    The memory is judged by the tool of the app it was saved from, or by the
+    model the user chose. Raises ``ConflictCheckSkipped`` when there is something
+    to compare with but neither is available, so the caller can say that no check
+    ran instead of reporting that nothing was found.
     """
     candidates = find_candidates(engine, new_memory, top_k=top_k)
-    return _verdict_from_candidates(new_memory, candidates, cfg=cfg)
+    app = new_memory.source.type if new_memory.source.type in backend.APPS else None
+    if candidates and not backend.own_tool(app) and not backend.chosen_model(cfg):
+        raise ConflictCheckSkipped(
+            f"conflict check skipped: no model to compare memories with. Run `{backend.CHOOSE_COMMAND}` to choose one."
+        )
+    return _verdict_from_candidates(new_memory, candidates, cfg=cfg, app=app)
 
 
 def pick_auto_supersede(conflicts: list[Conflict]) -> Conflict | None:
@@ -365,8 +380,14 @@ def decide(
     *,
     cfg: PoppyConfig,
     top_k: int = DEFAULT_TOP_K,
+    app: str | None = None,
 ) -> Decision:
-    """Decide ADD / SUPERSEDE / SKIP for one candidate. Does not write."""
+    """Decide ADD / SUPERSEDE / SKIP for one candidate. Does not write.
+
+    ``app`` is the app the chat came from. It is passed in rather than read from
+    the memory's source, because a chat from an unknown app is stamped with a
+    default source that says nothing about where its text may go.
+    """
     # One retrieval pass: fetch neighbours at min_score=0.0 so the lexical
     # prefilter can catch a near-identical duplicate the engine happened to score
     # low, and reuse the same neighbours for the LLM verdict below.
@@ -390,7 +411,7 @@ def decide(
     # Tier 2: ambiguous band — let the LLM judge, reusing the neighbours already
     # fetched (no second engine.retrieve). Only a single high-confidence
     # contradiction/replacement supersedes; everything else biases to ADD.
-    conflicts = _verdict_from_candidates(candidate, neighbours, cfg=cfg)
+    conflicts = _verdict_from_candidates(candidate, neighbours, cfg=cfg, app=app)
     pick = pick_auto_supersede(conflicts)
     if pick is not None:
         return Decision(
@@ -409,6 +430,7 @@ def reconcile_and_ingest(
     cfg: PoppyConfig,
     poppy_dir: Path,
     top_k: int = DEFAULT_TOP_K,
+    app: str | None = None,
 ) -> ReconcileSummary:
     """Reconcile each candidate against the store, then apply the decision.
 
@@ -422,7 +444,7 @@ def reconcile_and_ingest(
         # Candidates arrive already secret-redacted from orchestrator.build_capture_memories
         # — redaction happens at construction, the single earliest seam, so
         # both the store and the local capture journal only ever see masked content.
-        decision = decide(engine, mem, cfg=cfg, top_k=top_k)
+        decision = decide(engine, mem, cfg=cfg, top_k=top_k, app=app)
         summary.decisions.append(decision)
         if decision.action is Action.ADD:
             engine.ingest(mem)

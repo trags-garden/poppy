@@ -12,10 +12,10 @@ testable without a live agent session. Three rules drive it:
 
 * **Active** (capture is running): a reassuring line with the memory count and how
   many memories the last session captured — proof the loop runs.
-* **INACTIVE** (consented but broken — no backend, remote-only, a host CLI whose
-  every extraction fails, or the engine failed to load): a *loud* line, because
-  this is the silent-breakage case the banner exists to catch (a
-  partially-installed Poppy that quietly captures nothing for weeks).
+* **INACTIVE** (consented but nothing is saved — the app's own tool is missing and
+  no model was chosen, every extraction fails, or the engine failed to load): a
+  *loud* line, because this is the silent-breakage case the banner exists to catch
+  (a partially-installed Poppy that quietly captures nothing for weeks).
 * **Consent pending**: a nudge pointing at ``poppy autocapture on --global`` — never a
   misleading "0 captured", since nothing is captured until consent is recorded.
 
@@ -25,6 +25,7 @@ silent: the developer made that choice, so the banner does not nag every session
 
 from __future__ import annotations
 
+from poppy.capture.backend import ANY_APP, CHOOSE_COMMAND, saving_off_text
 from poppy.capture.policy import CaptureStatus
 
 # Statuses that mean "the developer turned this off on purpose" — no banner.
@@ -40,9 +41,8 @@ _SILENT_STATUSES = frozenset({CaptureStatus.DISABLED_OPT_OUT, CaptureStatus.DISA
 _USER_FACING_STATUSES = frozenset(
     {
         CaptureStatus.INERT_PENDING,
-        CaptureStatus.WARN_REMOTE_ONLY,
+        CaptureStatus.NEEDS_MODEL,
         CaptureStatus.WARN_BACKEND_BROKEN,
-        CaptureStatus.DISABLED_NO_BACKEND,
     }
 )
 
@@ -71,13 +71,15 @@ def render_banner(
     last_session_count: int | None,
     engine_ok: bool = True,
     backend_cli: str | None = None,
+    saving_off: str | None = None,
 ) -> str | None:
     """Render the SessionStart banner line, or ``None`` when nothing should show.
 
     ``last_session_count`` is the journal's total for the most recent session that
     captured anything (``None`` when nothing has ever been captured).
     ``backend_cli`` names the failing extraction backend for the
-    ``WARN_BACKEND_BROKEN`` line.
+    ``WARN_BACKEND_BROKEN`` line. ``saving_off`` is the ``NEEDS_MODEL`` line,
+    worded for the app of this session by ``capture.backend.saving_off_text``.
     """
     # A broken engine means recall itself is down — the loudest INACTIVE case,
     # independent of capture consent/backend.
@@ -111,27 +113,22 @@ def render_banner(
         )
 
     if status is CaptureStatus.WARN_BACKEND_BROKEN:
-        # The host CLI exists but every extraction fails (a logged-out CLI, say):
-        # the exact "quietly captures nothing for weeks" case the banner is for.
-        backend = f"`{backend_cli}`" if backend_cli else "your host CLI"
+        # The tool or model exists but every extraction fails (a logged-out CLI,
+        # say): the exact "quietly captures nothing for weeks" case the banner is for.
+        if backend_cli == "openai-compat":
+            backend, check = "the model you chose", f"its address and key with `{CHOOSE_COMMAND}`"
+        else:
+            backend = f"`{backend_cli}`" if backend_cli else "your AI tool"
+            check = "that the tool runs and is logged in"
         return (
             "## Poppy: INACTIVE\n"
             f"Auto-capture is on but every extraction through {backend} is failing, "
-            "so nothing is being captured. Check that the CLI runs and is logged in, "
+            f"so nothing is being captured. Check {check}, "
             "then `poppy doctor` for the error."
         )
 
-    if status in (CaptureStatus.WARN_REMOTE_ONLY, CaptureStatus.DISABLED_NO_BACKEND):
-        if status is CaptureStatus.WARN_REMOTE_ONLY:
-            why = "only a paid remote backend is configured, so capture will not auto-spend"
-        else:
-            why = "no extraction backend was found"
-        return (
-            "## Poppy: INACTIVE\n"
-            f"Auto-capture is on but {why}, so nothing is being captured. "
-            "Install a host CLI (claude / cursor-agent / codex / gemini) for free local capture, "
-            "then `poppy doctor` to verify."
-        )
+    if status is CaptureStatus.NEEDS_MODEL:
+        return f"## Poppy: INACTIVE\n{saving_off or saving_off_text(ANY_APP)}"
 
     # ACTIVE / FORCED_ENV — capture is running.
     line = f"## Poppy: active\nRemembering as you work · {_memory_clause(memory_count, project)}"

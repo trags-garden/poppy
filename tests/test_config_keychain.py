@@ -23,8 +23,9 @@ import pytest
 from poppy import keychain
 from poppy.config import (
     TRAGS_API_KEY_ENV,
+    TRAGS_KEY,
     PoppyConfig,
-    _trags_key_account,
+    _key_account,
     load_config,
     resolve_trags_api_key,
     save_config,
@@ -32,6 +33,11 @@ from poppy.config import (
 )
 
 KEY = "usr_secretkey_abc123"
+
+
+def _trags_key_account(poppy_dir: Path) -> str:
+    return _key_account(TRAGS_KEY, poppy_dir)
+
 
 try:
     import keyring  # noqa: F401
@@ -171,18 +177,18 @@ def test_migration_scrub_preserves_a_concurrent_setting(tmp_path, monkeypatch):
     from poppy import telemetry
 
     (tmp_path / "config.json").write_text(json.dumps({"trags_api_key": KEY, "auto_sync": "off"}))
-    real_store = config_module._store_trags_key_in_keychain
+    real_store = config_module._store_key_in_keychain
     other_writer_done = False
 
-    def store_then_answer(config):
+    def store_then_answer(key, config):
         nonlocal other_writer_done
-        stored = real_store(config)
+        stored = real_store(key, config)
         if stored and not other_writer_done:
             other_writer_done = True
             telemetry.set_enabled(tmp_path, False)
         return stored
 
-    monkeypatch.setattr(config_module, "_store_trags_key_in_keychain", store_then_answer)
+    monkeypatch.setattr(config_module, "_store_key_in_keychain", store_then_answer)
     load_config(tmp_path)
 
     saved = json.loads((tmp_path / "config.json").read_text())
@@ -610,7 +616,7 @@ def test_config_set_does_not_claim_the_keychain_when_the_location_is_unknown(tmp
     import poppy.config as config_module
     from poppy.cli.main import cli
 
-    monkeypatch.setattr(config_module, "trags_api_key_location", lambda _poppy_dir: "keychain-unreadable")
+    monkeypatch.setattr(config_module, "stored_key_location", lambda _key, _poppy_dir: "keychain-unreadable")
 
     res = CliRunner().invoke(cli, ["config", "set", "trags-api-key", KEY], env={"POPPY_DIR": str(tmp_path)})
 

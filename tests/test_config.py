@@ -15,6 +15,7 @@ from poppy.cli.main import cli
 from poppy.config import (
     _REGISTRY,
     _SETTABLE,
+    STORED_KEYS,
     PoppyConfig,
     _registry_field_names,
     load_config,
@@ -415,14 +416,14 @@ def test_relevance_floor_load_clamps_bad_stored_value(tmp_path):
 # ---------- Config key registry ----------
 
 # One round-trip sample per settable key: (input string, expected loaded value).
-# trags-api-key is covered by the keychain tests above — its persistence is
-# backend-dependent, so it does not fit this generic set/save/load loop.
+# trags-api-key and consolidate-api-key are covered by the keychain tests: their
+# persistence is backend-dependent, so they do not fit this generic
+# set/save/load loop.
 _SETTABLE_SAMPLES = {
     "trags-api-url": ("https://example.test", "https://example.test"),
     "consolidate-enabled": ("true", True),
     "consolidate-model": ("gpt-x", "gpt-x"),
     "consolidate-base-url": ("https://llm.test/v1", "https://llm.test/v1"),
-    "consolidate-api-key": ("sk-xyz", "sk-xyz"),
     "auto-supersede": ("auto", "auto"),
     "auto-sync": ("off", "off"),
     "recall-min-score": ("0.4", 0.4),
@@ -444,7 +445,7 @@ def test_registry_covers_every_config_field():
 
 def test_every_settable_key_has_a_round_trip_sample():
     """A newly added `config set` key must also get a round-trip sample below."""
-    assert set(_SETTABLE_SAMPLES) == set(_SETTABLE) - {"trags-api-key"}
+    assert set(_SETTABLE_SAMPLES) == set(_SETTABLE) - set(STORED_KEYS)
 
 
 @pytest.mark.parametrize("name", sorted(_SETTABLE_SAMPLES))
@@ -776,7 +777,7 @@ def test_pin_and_key_migration_store_the_key_once(tmp_path, monkeypatch):
     import poppy.config as config_module
 
     stores = []
-    monkeypatch.setattr(config_module, "_store_trags_key_in_keychain", lambda cfg: stores.append(1) or True)
+    monkeypatch.setattr(config_module, "_store_key_in_keychain", lambda key, cfg: stores.append(1) or True)
     (tmp_path / "config.json").write_text('{"trags_api_key": "usr_plain"}')
     _write_sync_state(tmp_path, _OLD_API)
 

@@ -1,14 +1,16 @@
 """Tests for ConsolidationPolicy (consent and default-on precedence).
 
 Covers the full precedence matrix: consent-absent inert, env-off beats config,
-env-on forces, explicit opt-out persists, host-CLI default-on, remote-only WARN
-(no auto-spend), no-backend disabled, and the legacy-bool grandfather.
+env-on forces, explicit opt-out persists, on by default through the app's own
+tool or a chosen model, off when there is neither, and the legacy-bool
+grandfather.
 """
 
 from __future__ import annotations
 
 import pytest
 
+from poppy.capture.backend import ANY_APP
 from poppy.capture.policy import (
     CaptureStatus,
     Consent,
@@ -16,19 +18,13 @@ from poppy.capture.policy import (
     evaluate,
     host_cli_available,
     is_capture_enabled,
-    remote_backend_configured,
+    status_message,
 )
 from poppy.config import PoppyConfig
 
 
 def _cfg(**kw) -> PoppyConfig:
     return PoppyConfig(**kw)
-
-
-@pytest.fixture(autouse=True)
-def _clear_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for var in ("POPPY_CONSOLIDATE", "POPPY_CONSOLIDATE_MODEL", "POPPY_CONSOLIDATE_API_KEY", "OPENAI_API_KEY"):
-        monkeypatch.delenv(var, raising=False)
 
 
 def test_consent_absent_is_inert() -> None:
@@ -44,8 +40,16 @@ def test_env_off_beats_granted_config(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_env_on_forces_even_when_pending(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("POPPY_CONSOLIDATE", "1")
-    assert evaluate(_cfg(), host_cli=False, remote=False) is CaptureStatus.FORCED_ENV
-    assert is_capture_enabled(_cfg(), host_cli=False, remote=False) is True
+    assert evaluate(_cfg(), host_cli=True) is CaptureStatus.FORCED_ENV
+    assert evaluate(_cfg(), host_cli=False, model=True) is CaptureStatus.FORCED_ENV
+    assert is_capture_enabled(_cfg(), host_cli=True) is True
+
+
+def test_env_on_does_not_choose_a_receiver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Forcing capture on says nothing about who may read the chat."""
+    monkeypatch.setenv("POPPY_CONSOLIDATE", "1")
+    assert evaluate(_cfg(), host_cli=False, model=False) is CaptureStatus.NEEDS_MODEL
+    assert is_capture_enabled(_cfg(), host_cli=False, model=False) is False
 
 
 def test_opt_out_disabled_even_with_backend() -> None:
@@ -58,20 +62,48 @@ def test_granted_host_cli_is_active() -> None:
     assert is_capture_enabled(_cfg(consent="granted"), host_cli=True) is True
 
 
-def test_cursor_agent_is_a_free_host_cli(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/cursor-agent" if name == "cursor-agent" else None)
+def test_any_supported_tool_counts_when_no_app_is_given(ai_tools) -> None:
+    assert host_cli_available() is False
+    ai_tools("cursor-agent")
     assert host_cli_available() is True
 
 
-def test_granted_remote_only_warns_no_autospend() -> None:
-    assert evaluate(_cfg(consent="granted"), host_cli=False, remote=True) is CaptureStatus.WARN_REMOTE_ONLY
-    # WARN-inactive is not "enabled" — never auto-spend on a paid backend.
-    assert is_capture_enabled(_cfg(consent="granted"), host_cli=False, remote=True) is False
+def test_a_chosen_model_alone_enables_capture_but_not_without_consent() -> None:
+    assert evaluate(_cfg(consent="granted"), host_cli=False, model=True) is CaptureStatus.ACTIVE
+    assert is_capture_enabled(_cfg(consent="granted"), host_cli=False, model=True) is True
+    assert evaluate(_cfg(), host_cli=False, model=True) is CaptureStatus.INERT_PENDING
+    assert evaluate(_cfg(consent="denied"), host_cli=False, model=True) is CaptureStatus.DISABLED_OPT_OUT
 
 
-def test_granted_no_backend_disabled() -> None:
-    assert evaluate(_cfg(consent="granted"), host_cli=False, remote=False) is CaptureStatus.DISABLED_NO_BACKEND
-    assert is_capture_enabled(_cfg(consent="granted"), host_cli=False, remote=False) is False
+def test_granted_with_nowhere_to_send_needs_a_model() -> None:
+    assert evaluate(_cfg(consent="granted"), host_cli=False, model=False) is CaptureStatus.NEEDS_MODEL
+    assert is_capture_enabled(_cfg(consent="granted"), host_cli=False, model=False) is False
+
+
+@pytest.mark.parametrize("app", ["cursor", "codex", "gemini", "some-other-app", None])
+def test_another_apps_tool_does_not_enable_capture(ai_tools, app: str | None) -> None:
+    ai_tools("claude")
+    cfg = _cfg(consent="granted")
+    assert evaluate(cfg, app=app) is CaptureStatus.NEEDS_MODEL
+    assert evaluate(cfg, app="claude-code") is CaptureStatus.ACTIVE
+    assert evaluate(cfg, app=ANY_APP) is CaptureStatus.ACTIVE
+    assert evaluate(cfg) is CaptureStatus.ACTIVE  # status and doctor: works for at least one app
+
+
+@pytest.mark.usefixtures("chosen_model")
+@pytest.mark.parametrize("app", ["codex", None])
+def test_a_chosen_model_serves_every_app(app: str | None) -> None:
+    assert evaluate(_cfg(consent="granted"), app=app) is CaptureStatus.ACTIVE
+
+
+def test_active_message_does_not_claim_the_text_stays_local() -> None:
+    assert "locally" not in status_message(CaptureStatus.ACTIVE)
+
+
+def test_needs_model_message_names_what_is_missing_from_a_started_choice() -> None:
+    message = status_message(CaptureStatus.NEEDS_MODEL, cfg=_cfg(consolidate_model="some-model"))
+    assert "some-model has no address" in message
+    assert "poppy autocapture model" in message
 
 
 def test_legacy_bool_grandfathered_as_granted() -> None:
@@ -84,12 +116,6 @@ def test_opt_out_persists_over_legacy_bool() -> None:
     cfg = _cfg(consent="denied", consolidate_enabled=True)
     assert effective_consent(cfg) is Consent.DENIED
     assert is_capture_enabled(cfg, host_cli=True) is False
-
-
-def test_remote_backend_detection() -> None:
-    assert remote_backend_configured(_cfg(consolidate_model="x", consolidate_api_key="k")) is True
-    assert remote_backend_configured(_cfg(consolidate_model="x")) is False
-    assert remote_backend_configured(_cfg()) is False
 
 
 # --- per-project off switch -------------------------------------
@@ -116,7 +142,7 @@ def test_env_override_beats_project_disable(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("POPPY_CONSOLIDATE", "off")
     assert evaluate(cfg, project="client-secret", host_cli=True) is CaptureStatus.DISABLED_ENV
     monkeypatch.setenv("POPPY_CONSOLIDATE", "on")
-    assert evaluate(cfg, project="client-secret", host_cli=False, remote=False) is CaptureStatus.FORCED_ENV
+    assert evaluate(cfg, project="client-secret", host_cli=True) is CaptureStatus.FORCED_ENV
 
 
 def test_disabled_project_shown_before_pending_consent() -> None:

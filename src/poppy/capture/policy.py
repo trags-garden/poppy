@@ -8,15 +8,19 @@ loop, `poppy doctor`, and the SessionStart notice all agree.
 Consent and default-on precedence:
 
     explicit env ON          -> FORCED_ENV    (operator override; implies consent)
-    explicit env ON + failing CLI -> WARN_BACKEND_BROKEN (still forced on, but broken)
+    explicit env ON + every extraction failing -> WARN_BACKEND_BROKEN (still forced on, but broken)
+    explicit env ON + nowhere the chat may go -> NEEDS_MODEL (consent is implied, a receiver is not)
     explicit env OFF         -> DISABLED_ENV
     project on the deny-list -> DISABLED_PROJECT (per-project off switch)
     consent not yet given    -> INERT_PENDING  (prompt/notice shown; nothing captured)
     explicit opt-out         -> DISABLED_OPT_OUT (persisted; survives a default change)
-    consent + failing CLI    -> WARN_BACKEND_BROKEN (host CLI present but every run fails)
-    consent + host-CLI       -> ACTIVE         (default-on, free backend)
-    consent + remote-only    -> WARN_REMOTE_ONLY (do NOT auto-spend on a paid model)
-    consent + no backend     -> DISABLED_NO_BACKEND
+    consent + nowhere the chat may go -> NEEDS_MODEL (nothing is sent until the user chooses)
+    consent + every extraction failing -> WARN_BACKEND_BROKEN (still enabled, but broken)
+    consent + own tool or chosen model -> ACTIVE (default-on)
+
+Where a chat may go is decided by ``capture.backend``: the own tool of the app it
+was held in, or a model the user chose in Poppy. Consent to capture never stands
+in for that choice, whether it was recorded or implied by the env override.
 
 The per-project deny-list is a scoping control layered on top of the
 global consent, not per-project consent: consent stays one-time and global. It
@@ -35,14 +39,11 @@ default change can never silently re-enable capture someone turned off.
 from __future__ import annotations
 
 import os
-import shutil
 from enum import Enum
 
+from poppy.capture.backend import ANY_APP, APPS, chosen_model, own_tool, saving_off_text
 from poppy.capture.health import backend_failing
-from poppy.config import PoppyConfig, resolved_consolidate_settings
-
-# Host CLIs that can run extraction for free on the user's existing login.
-_HOST_CLIS = ("claude", "cursor-agent", "codex", "gemini")
+from poppy.config import PoppyConfig
 
 _ENV_VAR = "POPPY_CONSOLIDATE"
 _ENV_ON = {"1", "true", "yes", "on"}
@@ -63,13 +64,12 @@ class CaptureStatus(str, Enum):
     DISABLED_OPT_OUT = "disabled_opt_out"
     DISABLED_ENV = "disabled_env"
     DISABLED_PROJECT = "disabled_project"
-    WARN_REMOTE_ONLY = "warn_remote_only"
+    NEEDS_MODEL = "needs_model"
     WARN_BACKEND_BROKEN = "warn_backend_broken"
-    DISABLED_NO_BACKEND = "disabled_no_backend"
 
 
 # Statuses under which capture actually runs. WARN_BACKEND_BROKEN is in the set on
-# purpose: the host CLI is failing, not switched off, so capture must keep
+# purpose: the tool or model is failing, not switched off, so capture must keep
 # firing — that is what lets a re-login clear the failure record by itself.
 ENABLED_STATUSES = frozenset({CaptureStatus.ACTIVE, CaptureStatus.FORCED_ENV, CaptureStatus.WARN_BACKEND_BROKEN})
 
@@ -85,14 +85,8 @@ def _env_override() -> str | None:
 
 
 def host_cli_available() -> bool:
-    """True if any free host-CLI backend is on PATH."""
-    return any(shutil.which(c) for c in _HOST_CLIS)
-
-
-def remote_backend_configured(cfg: PoppyConfig) -> bool:
-    """True if a paid OpenAI-compatible backend is configured (model + key)."""
-    settings = resolved_consolidate_settings(cfg)
-    return bool(settings.model and settings.api_key)
+    """True if the own tool of at least one supported app is on PATH."""
+    return any(own_tool(app) for app in APPS)
 
 
 def effective_consent(cfg: PoppyConfig) -> Consent:
@@ -116,18 +110,23 @@ def evaluate(
     cfg: PoppyConfig,
     *,
     project: str | None = None,
+    app: str | None = ANY_APP,
     host_cli: bool | None = None,
-    remote: bool | None = None,
+    model: bool | None = None,
     backend_broken: bool | None = None,
 ) -> CaptureStatus:
     """Resolve capture status from the consent and default-on precedence rule.
 
     ``project`` is the current project name (from ``project_from_cwd``); when it is
     on the per-project deny-list, capture is off for this repo regardless of
-    consent. ``host_cli`` / ``remote`` / ``backend_broken`` override backend
-    detection for tests; ``None`` means auto-detect.
+    consent. ``app`` is the app the chat came from: only its own tool counts, so
+    another app's tool on PATH does not make capture available for it. ``None``
+    is a chat that could not be identified, which only a chosen model can serve.
+    The default asks whether capture could work for any app, for callers that are
+    not about one chat. ``host_cli`` / ``model`` / ``backend_broken`` override
+    backend detection for tests; ``None`` means auto-detect.
 
-    A host CLI on PATH is presence, not health: when the recorded backend health
+    A tool on PATH is presence, not health: when the recorded backend health
     says every recent extraction failed, the status is
     ``WARN_BACKEND_BROKEN`` instead of ``ACTIVE`` so the banner and doctor stop
     reporting a dead backend as healthy. That check runs under the forced-on
@@ -139,9 +138,7 @@ def evaluate(
     if env == "on":
         # WARN_BACKEND_BROKEN is an enabled status, so capture still runs exactly
         # as the override asks — the operator just also gets told it is failing.
-        if backend_broken is None:
-            backend_broken = backend_failing()
-        return CaptureStatus.WARN_BACKEND_BROKEN if backend_broken else CaptureStatus.FORCED_ENV
+        return _backend_status(cfg, app, host_cli, model, backend_broken, working=CaptureStatus.FORCED_ENV)
     if env == "off":
         return CaptureStatus.DISABLED_ENV
 
@@ -156,36 +153,50 @@ def evaluate(
     if consent is Consent.DENIED:
         return CaptureStatus.DISABLED_OPT_OUT
 
+    return _backend_status(cfg, app, host_cli, model, backend_broken, working=CaptureStatus.ACTIVE)
+
+
+def _backend_status(
+    cfg: PoppyConfig,
+    app: str | None,
+    host_cli: bool | None,
+    model: bool | None,
+    backend_broken: bool | None,
+    *,
+    working: CaptureStatus,
+) -> CaptureStatus:
+    """``working``, unless the chat has nowhere it may go or every extraction fails."""
     if host_cli is None:
-        host_cli = host_cli_available()
-    if host_cli:
-        if backend_broken is None:
-            backend_broken = backend_failing()
-        if backend_broken:
-            return CaptureStatus.WARN_BACKEND_BROKEN
-        return CaptureStatus.ACTIVE
-    if remote is None:
-        remote = remote_backend_configured(cfg)
-    if remote:
-        return CaptureStatus.WARN_REMOTE_ONLY
-    return CaptureStatus.DISABLED_NO_BACKEND
+        host_cli = host_cli_available() if app == ANY_APP else own_tool(app) is not None
+    if not host_cli:
+        # Checked second: it can mean a keychain read for the key.
+        if model is None:
+            model = chosen_model(cfg) is not None
+        if not model:
+            return CaptureStatus.NEEDS_MODEL
+    if backend_broken is None:
+        backend_broken = backend_failing()
+    return CaptureStatus.WARN_BACKEND_BROKEN if backend_broken else working
 
 
 def is_capture_enabled(
     cfg: PoppyConfig,
     *,
     project: str | None = None,
+    app: str | None = ANY_APP,
     host_cli: bool | None = None,
-    remote: bool | None = None,
+    model: bool | None = None,
     backend_broken: bool | None = None,
 ) -> bool:
-    """Whether auto-capture should run right now (for ``project``, if given)."""
-    status = evaluate(cfg, project=project, host_cli=host_cli, remote=remote, backend_broken=backend_broken)
+    """Whether auto-capture should run right now (for ``project`` and ``app``, if given)."""
+    status = evaluate(cfg, project=project, app=app, host_cli=host_cli, model=model, backend_broken=backend_broken)
     return status in ENABLED_STATUSES
 
 
 _STATUS_MESSAGES = {
-    CaptureStatus.ACTIVE: "Auto-capture is active (extracting locally via your host CLI).",
+    CaptureStatus.ACTIVE: (
+        "Auto-capture is active, through the AI tool each chat was held with or the model you chose."
+    ),
     CaptureStatus.FORCED_ENV: f"Auto-capture forced on by {_ENV_VAR}.",
     CaptureStatus.INERT_PENDING: (
         "Auto-capture is pending your consent; nothing is captured yet. "
@@ -198,19 +209,16 @@ _STATUS_MESSAGES = {
     CaptureStatus.DISABLED_PROJECT: (
         "Auto-capture is off for this project. Run `poppy autocapture on` here to re-enable it."
     ),
-    CaptureStatus.WARN_REMOTE_ONLY: (
-        "Auto-capture is INACTIVE: only a paid remote backend is configured, so capture will not "
-        "auto-spend. Install a host CLI (claude/cursor-agent/codex/gemini) for free local capture."
-    ),
     CaptureStatus.WARN_BACKEND_BROKEN: (
-        "Auto-capture is INACTIVE: the host CLI is on PATH but every extraction is failing, so "
-        "nothing is being captured. Check that the CLI runs and is logged in."
-    ),
-    CaptureStatus.DISABLED_NO_BACKEND: (
-        "Auto-capture is INACTIVE: no extraction backend found. Install a supported host CLI for free local capture."
+        "Auto-capture is INACTIVE: the tool or model that reads your chats fails every time, so "
+        "nothing is being captured. Check that the tool runs and is logged in, or that the model "
+        "you chose has the right address and key."
     ),
 }
 
 
-def status_message(status: CaptureStatus) -> str:
+def status_message(status: CaptureStatus, *, cfg: PoppyConfig | None = None, app: str | None = ANY_APP) -> str:
+    """The status in one line. ``cfg`` lets it name what is missing from a started model choice."""
+    if status is CaptureStatus.NEEDS_MODEL:
+        return saving_off_text(app, cfg)
     return _STATUS_MESSAGES.get(status, str(status.value))

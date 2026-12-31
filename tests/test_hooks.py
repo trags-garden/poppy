@@ -57,6 +57,7 @@ def test_session_start_silent_when_disabled_and_no_memories(tmp_path, monkeypatc
     assert result.stdout == ""  # no banner + no memories → no output
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_session_start_active_banner_shows_counts(tmp_path, monkeypatch):
     """When capture is active the banner reports the project memory count and the
     last session's capture total (user stories 14-15)."""
@@ -103,13 +104,11 @@ def test_session_start_consent_pending_banner_points_to_enable(tmp_path, monkeyp
 
 
 def test_session_start_inactive_when_consented_but_no_backend(tmp_path, monkeypatch):
-    """Consented but no extraction backend → a loud INACTIVE banner, the
+    """Consented but nowhere the chat may go → a loud INACTIVE banner, the
     silent-breakage case the banner exists to catch (user story 16)."""
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
     monkeypatch.delenv("POPPY_CONSOLIDATE", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     (tmp_path / "config.json").write_text(json.dumps({"consent": "granted"}))
-    monkeypatch.setattr("poppy.capture.policy.host_cli_available", lambda: False)
 
     runner = CliRunner()
     payload = json.dumps({"cwd": str(tmp_path), "session_id": "s1", "hook_event_name": "SessionStart"})
@@ -118,10 +117,10 @@ def test_session_start_inactive_when_consented_but_no_backend(tmp_path, monkeypa
     envelope = json.loads(result.stdout)
     ctx = envelope["hookSpecificOutput"]["additionalContext"]
     assert "INACTIVE" in ctx
-    assert "no extraction backend" in ctx
+    assert "poppy autocapture model" in ctx
     # The INACTIVE breakage warning must reach the human too.
     assert "INACTIVE" in envelope["systemMessage"]
-    assert "no extraction backend" in envelope["systemMessage"]
+    assert "poppy autocapture model" in envelope["systemMessage"]
 
 
 def test_session_start_shows_project_off_banner_without_system_message(tmp_path, monkeypatch):
@@ -148,6 +147,7 @@ def test_session_start_shows_project_off_banner_without_system_message(tmp_path,
     assert "systemMessage" not in envelope
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_session_start_active_banner_not_surfaced_as_system_message(tmp_path, monkeypatch):
     """The reassuring ACTIVE line stays agent-context only — no
     systemMessage, so a working install never nags the human every session."""
@@ -527,6 +527,7 @@ def test_hooks_stay_quiet_when_only_another_project_matches(tmp_path, monkeypatc
 
 
 @_ALL_HOOKS
+@pytest.mark.usefixtures("chosen_model")
 def test_hooks_outside_a_project_show_only_memories_without_one(tmp_path, monkeypatch, command, fields):
     _seed_seed_engine(tmp_path, content="client A runs asyncpg on staging", project="client-a")
     _seed_seed_engine(tmp_path, content="client B pins asyncpg below 0.30", project="client-b")
@@ -617,6 +618,7 @@ def test_project_from_cwd_ignores_a_folder_that_only_claims_to_be_a_worktree(tmp
 
 
 @_ALL_HOOKS
+@pytest.mark.usefixtures("chosen_model")
 def test_hooks_in_a_worktree_show_the_main_project_and_its_own_older_memories(tmp_path, monkeypatch, command, fields):
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
     monkeypatch.setenv("POPPY_CONSOLIDATE", "1")
@@ -874,6 +876,7 @@ def test_apply_patch_extracts_multiple_unique_paths():
     assert _tool_file_paths("apply_patch", {"command": patch}) == ["src/a.py", "src/b.py"]
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_stop_only_stamps_last_seen(tmp_path, monkeypatch):
     from poppy.capture import _state
 
@@ -923,6 +926,7 @@ def test_session_end_consolidation_disabled_when_not_opted_in(tmp_path, monkeypa
     assert result.exit_code == 0
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_session_end_logs_payload_and_spawns_worker(tmp_path, monkeypatch):
     """session-end must log the payload AND attempt a detached worker spawn."""
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
@@ -964,6 +968,7 @@ def test_session_end_logs_payload_and_spawns_worker(tmp_path, monkeypatch):
     assert spawned["argv"][1:] == ["hook", "_session-end-worker"]
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_session_end_worker_consolidates_when_enabled(tmp_path, monkeypatch):
     """The internal _session-end-worker is where the LLM call + storage runs."""
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
@@ -1003,6 +1008,7 @@ def test_session_end_worker_consolidates_when_enabled(tmp_path, monkeypatch):
     assert matched[0].memory_type == "decision"
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_stop_hook_is_now_a_noop_even_when_consolidation_enabled(tmp_path, monkeypatch):
     """Regression guard: the legacy Stop hook must not run consolidation, even
     when POPPY_CONSOLIDATE=1 is set, because it fires every assistant turn."""
@@ -1037,6 +1043,7 @@ def test_stop_hook_is_now_a_noop_even_when_consolidation_enabled(tmp_path, monke
     )
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_session_end_worker_consolidation_idempotent(tmp_path, monkeypatch):
     """Running the worker twice for the same session_id must not double-store."""
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
@@ -1070,6 +1077,7 @@ def test_session_end_worker_consolidation_idempotent(tmp_path, monkeypatch):
     assert len(matched) == 1
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_replay_session_end_runs_consolidator_against_logged_payload(tmp_path, monkeypatch):
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
     monkeypatch.setenv("POPPY_CONSOLIDATE", "1")
@@ -1105,6 +1113,7 @@ def test_replay_session_end_runs_consolidator_against_logged_payload(tmp_path, m
     assert "stored 1 memories" in result.output
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_post_compact_logs_payload_and_spawns_worker(tmp_path, monkeypatch):
     """post-compact should write the debug log AND attempt a detached worker spawn."""
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
@@ -1146,6 +1155,7 @@ def test_post_compact_logs_payload_and_spawns_worker(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("summary_key", ["compact_summary", "summary"])
+@pytest.mark.usefixtures("chosen_model")
 def test_postcompact_debug_log_hardened_and_trimmed(tmp_path, monkeypatch, summary_key):
     """The enabled log contains only metadata and remains owner-only."""
     import stat as _stat
@@ -1154,7 +1164,6 @@ def test_postcompact_debug_log_hardened_and_trimmed(tmp_path, monkeypatch, summa
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
     monkeypatch.delenv("POPPY_CONSOLIDATE", raising=False)
     (tmp_path / "config.json").write_text(json.dumps({"consent": "granted"}))
-    monkeypatch.setattr("poppy.capture.policy.host_cli_available", lambda: True)
 
     class FakeProc:
         def __init__(self, *a, **kw):
@@ -1207,11 +1216,11 @@ def test_postcompact_debug_log_hardened_and_trimmed(tmp_path, monkeypatch, summa
 
 
 @pytest.mark.parametrize("summary_key", ["compact_summary", "summary"])
+@pytest.mark.usefixtures("chosen_model")
 def test_postcompact_debug_log_scrubs_existing_summaries(tmp_path, monkeypatch, summary_key):
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
     monkeypatch.delenv("POPPY_CONSOLIDATE", raising=False)
     (tmp_path / "config.json").write_text(json.dumps({"consent": "granted"}))
-    monkeypatch.setattr("poppy.capture.policy.host_cli_available", lambda: True)
     monkeypatch.setattr("poppy.cli.hooks._spawn_detached_worker", lambda *args: None)
     old_payload = {"session_id": "old-session", summary_key: "old full summary", "transcript_path": "/dev/null"}
     old_entry = {
@@ -1242,11 +1251,11 @@ def test_postcompact_debug_log_scrubs_existing_summaries(tmp_path, monkeypatch, 
         assert text not in log_text
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_postcompact_debug_log_scrub_tolerates_non_object_lines(tmp_path, monkeypatch):
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
     monkeypatch.delenv("POPPY_CONSOLIDATE", raising=False)
     (tmp_path / "config.json").write_text(json.dumps({"consent": "granted"}))
-    monkeypatch.setattr("poppy.capture.policy.host_cli_available", lambda: True)
     monkeypatch.setattr("poppy.cli.hooks._spawn_detached_worker", lambda *args: None)
     log_path = tmp_path / "postcompact-debug.log"
     log_path.write_text('"junk"\n' + json.dumps({"summary_head": "old summary preview"}) + "\n")
@@ -1266,6 +1275,7 @@ def test_postcompact_debug_log_scrub_tolerates_non_object_lines(tmp_path, monkey
 )
 @pytest.mark.parametrize("state", ["pending", "opted_out", "project_off"])
 @pytest.mark.parametrize("existing_log", [False, True])
+@pytest.mark.usefixtures("chosen_model")
 def test_capture_hooks_do_not_log_when_disabled(tmp_path, monkeypatch, command, log_name, state, existing_log):
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
     monkeypatch.delenv("POPPY_CONSOLIDATE", raising=False)
@@ -1278,7 +1288,6 @@ def test_capture_hooks_do_not_log_when_disabled(tmp_path, monkeypatch, command, 
         (tmp_path / "config.json").write_text(
             json.dumps({"consent": "granted", "disabled_projects": ["sensitive-project"]})
         )
-    monkeypatch.setattr("poppy.capture.policy.host_cli_available", lambda: True)
     spawned = []
     monkeypatch.setattr("poppy.cli.hooks._spawn_detached_worker", lambda *args: spawned.append(args))
     payload = {"cwd": str(project_dir), "session_id": "private-session", "compact_summary": "private summary"}
@@ -1340,6 +1349,7 @@ def test_replay_compact_cursor_transcript_without_summary(tmp_path, monkeypatch)
     assert "stored 1 memories" in result.output
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_replay_compact_runs_consolidator_against_logged_payload(tmp_path, monkeypatch):
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
     monkeypatch.setenv("POPPY_CONSOLIDATE", "1")
@@ -1371,6 +1381,7 @@ def test_replay_compact_runs_consolidator_against_logged_payload(tmp_path, monke
     assert "stored 1 memories" in result.output
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_session_start_floor_skips_recency_dump_but_keeps_banner(tmp_path, monkeypatch):
     """With a SessionStart floor configured, the unscored
     recency dump is suppressed while the status banner still shows."""
@@ -1766,6 +1777,7 @@ def test_cursor_session_start_null_transcript_resets_from_payload_host(tmp_path,
     assert get_watermark(tmp_path, "cursor-session") == 0
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_cursor_before_submit_uses_env_transcript_and_keeps_soft_cap(tmp_path, monkeypatch):
     from poppy.capture.cadence import DEFAULT_SOFT_CAP_K, record_capture
 
@@ -1818,6 +1830,7 @@ def test_cursor_resume_without_session_start_preserves_existing_watermark(tmp_pa
     assert get_watermark(tmp_path, "cursor-resume") == 4
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_cursor_session_end_worker_backstops_and_stamps_cursor_source(tmp_path, monkeypatch):
     from poppy.models import Filters
     from poppy.runtime import get_engine
@@ -1846,6 +1859,7 @@ def test_cursor_session_end_worker_backstops_and_stamps_cursor_source(tmp_path, 
     assert stored[0].source.type == "cursor"
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_cursor_session_end_null_transcript_stamps_liveness_and_fails_open(tmp_path, monkeypatch):
     from poppy.capture import _state
 
@@ -1869,6 +1883,7 @@ def test_cursor_session_end_null_transcript_stamps_liveness_and_fails_open(tmp_p
     assert _state.load(tmp_path)["cursor-null-end"]["last_seen_at"]
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_cursor_precompact_routes_to_transcript_backstop(tmp_path, monkeypatch):
     from poppy.models import Filters
     from poppy.runtime import get_engine
@@ -1897,6 +1912,7 @@ def test_cursor_precompact_routes_to_transcript_backstop(tmp_path, monkeypatch):
     assert stored[0].source.type == "cursor"
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_cursor_precompact_skips_extraction_when_session_lock_is_held(tmp_path, monkeypatch):
     from poppy.capture.lock import single_flight
     from poppy.capture.watermark import get_watermark
