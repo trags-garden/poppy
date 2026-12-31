@@ -395,7 +395,9 @@ def _apply_consolidate_base_url(config: "PoppyConfig", value: object) -> None:
 
 def _apply_consolidate_api_key(config: "PoppyConfig", value: object) -> None:
     config.consolidate_api_key = str(value)
-    address = resolved_consolidate_settings(config).base_url
+    # The saved address, never the one in the environment: the key is saved next to
+    # it, and outlives any variable.
+    address = config.consolidate_base_url
     config.consolidate_key_origin = model_address_origin(address) if value and address else None
 
 

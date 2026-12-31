@@ -328,6 +328,33 @@ def test_a_choice_the_environment_would_overrule_is_refused(run, store, monkeypa
     assert _choice(store) == (None, None)
 
 
+@pytest.mark.parametrize("address", [OTHER, f"{OTHER} "])
+@pytest.mark.parametrize(
+    "command", [("consolidate-api-key", KEY), ("consolidate-base-url", "https://new.test/v1")], ids=["key", "address"]
+)
+def test_config_set_never_ties_a_key_to_the_environments_address(run, store, monkeypatch, address, command) -> None:
+    run("config", "set", "consolidate-base-url", HOSTED)
+    run("config", "set", "consolidate-model", "m")
+    monkeypatch.setenv("POPPY_CONSOLIDATE_BASE_URL", address)
+    result = run("config", "set", *command)
+    assert result.exit_code != 0
+    assert "POPPY_CONSOLIDATE_BASE_URL" in result.output
+    assert _stored(store) is None
+    assert _choice(store) == ("m", HOSTED)
+
+
+def test_a_key_from_the_environment_is_announced(run, store, monkeypatch) -> None:
+    monkeypatch.setenv("POPPY_CONSOLIDATE_API_KEY", KEY)
+    result = run("autocapture", "model", "--url", HOSTED, "--model", "m")
+    assert "POPPY_CONSOLIDATE_API_KEY is set in your environment and will be sent to llm.test" in result.output
+
+
+def test_a_blank_key_at_the_prompt_saves_nothing(run, store, typing) -> None:
+    result = run("autocapture", "model", "--url", HOSTED, "--model", "m", input="  \ny\n")
+    assert result.exit_code != 0
+    assert _choice(store) == (None, None)
+
+
 def test_clear_does_not_claim_the_environments_choice_is_gone(run, store, monkeypatch) -> None:
     monkeypatch.setenv("POPPY_CONSOLIDATE_BASE_URL", LOCAL)
     monkeypatch.setenv("POPPY_CONSOLIDATE_MODEL", "from-env")

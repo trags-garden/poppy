@@ -21,7 +21,6 @@ from poppy.config import (
     model_address_host,
     model_address_origin,
     parse_setting,
-    resolved_consolidate_settings,
     update_config,
 )
 from poppy.engine.interface import RetrievalEngine
@@ -840,8 +839,10 @@ def config_set(key: str, value: str):
         except telemetry.TelemetryChoiceError as exc:
             raise click.ClickException(str(exc)) from exc
     else:
+        if key in ("consolidate-base-url", CONSOLIDATE_KEY.setting) and value:
+            _refuse_when_env_decides()
         before = load_config(poppy_dir)
-        if key == CONSOLIDATE_KEY.setting and value and not resolved_consolidate_settings(before).base_url:
+        if key == CONSOLIDATE_KEY.setting and value and not before.consolidate_base_url:
             raise click.ClickException(
                 "A key belongs to one address, and none is set. Run `poppy autocapture model`, "
                 "or set consolidate-base-url first."
@@ -1581,6 +1582,8 @@ def _save_model_choice(config: PoppyConfig, *, url: str, model: str, key: str | 
     chosen, problem = backend.resolve_choice(model, url, candidate)
     if chosen is None and ask:
         key = click.prompt(f"Key for {model_address_host(url)}", hide_input=True).strip()
+        if not key:
+            raise click.ClickException("Nothing was saved: no key was given.")
         candidate.consolidate_api_key, candidate.consolidate_key_origin = key, origin
         chosen, problem = backend.resolve_choice(model, url, candidate)
     if chosen is None:
@@ -1588,6 +1591,10 @@ def _save_model_choice(config: PoppyConfig, *, url: str, model: str, key: str | 
 
     click.echo(f"Model: {chosen.model} at {chosen.receiver}.")
     click.echo(_model_use_text(chosen))
+    if os.environ.get(CONSOLIDATE_KEY.env):
+        click.echo(
+            f"The key in {CONSOLIDATE_KEY.env} is set in your environment and will be sent to {chosen.receiver}."
+        )
     if ask and not click.confirm("Use this model?", default=False):
         click.echo("Nothing was changed.")
         return
@@ -1614,9 +1621,22 @@ def _model_env_overrides() -> list[str]:
     return [n for n in ("POPPY_CONSOLIDATE_MODEL", "POPPY_CONSOLIDATE_BASE_URL") if os.environ.get(n)]
 
 
+def _refuse_when_env_decides() -> None:
+    """Stop before saving an address or key that the environment would override.
+
+    Chats, and the key, would go somewhere other than the place just named.
+    """
+    overrides = _model_env_overrides()
+    if overrides:
+        raise click.ClickException(
+            f"Nothing was changed: {' and '.join(overrides)} in your environment decides where chats go. "
+            "Unset it and run this again."
+        )
+
+
 def _note_model_env_overrides() -> None:
     for name in _model_env_overrides():
-        click.echo(f"Note: {name} is set in your environment and overrides the saved choice.")
+        click.echo(f"Note: {name} is set in your environment and overrides the saved choice. Unset it to choose here.")
 
 
 def _clear_model_choice(poppy_dir: Path) -> None:
@@ -1705,14 +1725,7 @@ def autocapture_model(url: str | None, model_name: str | None, key_stdin: bool, 
             _ask_for_model(config)
         return
 
-    overrides = _model_env_overrides()
-    if overrides:
-        # The environment would win, so chats would go somewhere other than the
-        # place about to be confirmed.
-        raise click.ClickException(
-            f"Nothing was changed: {' and '.join(overrides)} in your environment decides where chats go. "
-            "Unset it and run this again."
-        )
+    _refuse_when_env_decides()
     url = (config.consolidate_base_url or "") if url is None else url.strip()
     model = (config.consolidate_model or "" if model_name is None else model_name).strip()
     url = _parse_model_url(url)
