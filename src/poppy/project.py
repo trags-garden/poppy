@@ -32,10 +32,64 @@ PROJECT_MARKERS: tuple[str, ...] = (
 )
 
 
+class ProjectName(str):
+    """A project name that remembers the worktree folder it was resolved from.
+
+    Earlier versions used a worktree's folder name as its project, so stored
+    memories and the capture deny-list can still hold that name. Carrying it
+    here lets both keep working without every caller passing a second value.
+    """
+
+    worktree_folder: str | None = None
+
+
+def _main_checkout(root: Path) -> Path | None:
+    """The main checkout when ``root`` is a linked git worktree, else None.
+
+    A linked worktree has a ``.git`` file, not a folder, that points at its
+    private git directory. The ``commondir`` file there leads to the shared one.
+    A submodule also has a ``.git`` file, but no ``commondir``.
+
+    The main checkout must list the worktree in return. Otherwise a downloaded
+    folder could name any repository in its ``.git`` file and be shown that
+    project's memories.
+    """
+    try:
+        if (root / ".git").is_symlink():
+            return None
+        pointer = (root / ".git").read_text(encoding="utf-8").strip()
+        if not pointer.startswith("gitdir:"):
+            return None
+        git_dir = Path(os.path.realpath(root / pointer.removeprefix("gitdir:").strip()))
+        common = Path(os.path.realpath(git_dir / (git_dir / "commondir").read_text(encoding="utf-8").strip()))
+        listed = os.path.realpath(git_dir / (git_dir / "gitdir").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    if git_dir.parent != common / "worktrees" or listed != os.path.realpath(root / ".git"):
+        return None
+    if common.is_relative_to(os.path.realpath(root)):
+        return None
+    # shortcut: worktrees of a bare repository have no main checkout to be named
+    # after, so each keeps its own folder name; upgrade when projects get an
+    # identity other than a folder name.
+    return common.parent if common.name == ".git" else None
+
+
+def _project_name(root: Path) -> str | None:
+    main = _main_checkout(root)
+    if main is None or not main.name or main.name == root.name:
+        return root.name or None
+    name = ProjectName(main.name)
+    name.worktree_folder = root.name
+    return name
+
+
 def project_from_cwd(cwd: str | None, max_depth: int = 6) -> str | None:
     """Resolve a project name from cwd by walking up looking for project markers.
 
-    Returns the basename of the directory containing the first marker found.
+    Returns the basename of the directory containing the first marker found. A
+    linked git worktree counts as its main checkout, so work on a branch in its
+    own folder shares the project's memories.
     Returns None if cwd is unset or no marker is found within ``max_depth``
     parents. Falling back to ``Path(cwd).name`` would mis-tag cases like
     ``~/code/personal`` where the basename ("personal") is not actually a
@@ -62,7 +116,7 @@ def project_from_cwd(cwd: str | None, max_depth: int = 6) -> str | None:
     for _ in range(max_depth):
         for marker in PROJECT_MARKERS:
             if (current / marker).exists():
-                return current.name or None
+                return _project_name(current)
         if current.parent == current:
             break
         current = current.parent

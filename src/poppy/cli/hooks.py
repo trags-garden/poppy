@@ -10,6 +10,7 @@ import os
 import re
 import sys
 from collections.abc import Callable
+from itertools import zip_longest
 from pathlib import Path
 
 import click
@@ -225,6 +226,18 @@ def _multi_token_retrieve(
     return out
 
 
+def _stored_project_names(project: str | None) -> list[str]:
+    """The names this project's memories are stored under.
+
+    In a git worktree that is also the worktree's folder name, which earlier
+    versions used as the project.
+    """
+    if not project:
+        return []
+    folder = getattr(project, "worktree_folder", None)
+    return [project, folder] if folder else [project]
+
+
 def _retrieve_for_project(
     engine: RetrievalEngine, tokens: list[str], project: str | None, limit: int
 ) -> list[ScoredMemory]:
@@ -235,10 +248,14 @@ def _retrieve_for_project(
     pnpm") are meant for everywhere, so they fill in when the project has no
     match, and are the only ones used outside a known project.
     """
-    if project:
-        results = _multi_token_retrieve(engine, tokens, Filters(project=project), limit=limit)
-        if results:
-            return results
+    per_name = [
+        _multi_token_retrieve(engine, tokens, Filters(project=name), limit=limit)
+        for name in _stored_project_names(project)
+    ]
+    # Take turns, so a worktree's older memories can't crowd out the project's.
+    results = [r for turn in zip_longest(*per_name) for r in turn if r is not None]
+    if results:
+        return results[:limit]
     return _multi_token_retrieve(engine, tokens, Filters(without_project=True), limit=limit)
 
 
@@ -345,8 +362,9 @@ def session_start():
         try:
             engine = get_fast_engine(poppy_dir)
             # Outside a known project, never list other projects' memories.
-            filters = Filters(project=project) if project else Filters(without_project=True)
-            scoped = engine.list_all(filters=filters, limit=10_000)
+            filters = [Filters(project=name) for name in _stored_project_names(project)]
+            scoped = [m for f in filters or [Filters(without_project=True)] for m in engine.list_all(f, limit=10_000)]
+            scoped.sort(key=lambda m: m.created_at, reverse=True)
             memory_count = len(scoped)
             memories = scoped[:_SESSION_START_MAX_MEMORIES]
         except Exception as exc:
