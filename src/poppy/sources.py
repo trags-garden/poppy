@@ -26,7 +26,7 @@ GENERIC_AGENT = "agent"
 _ALIASES: dict[str, tuple[str, ...]] = {
     "claude-code": ("claude-code", "claudecode", "claude-code-cli"),
     "cursor": ("cursor",),
-    "codex": ("codex", "codex-cli"),
+    "codex": ("codex", "codex-cli", "codex-mcp-client"),
     "gemini": ("gemini", "gemini-cli", "gemini cli"),
     "goose": ("goose",),
     "windsurf": ("windsurf",),

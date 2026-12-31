@@ -21,7 +21,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import shutil
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -30,6 +30,7 @@ from poppy.config import (
     CONSOLIDATE_KEY,
     PoppyConfig,
     model_address_host,
+    model_address_origin,
     resolve_stored_key,
     resolved_consolidate_settings,
 )
@@ -57,7 +58,7 @@ APPS: dict[str, AppTool] = {
 # not about one chat. Distinct from None, which is a chat from an unknown app.
 ANY_APP = "any-app"
 
-OPENAI_HOST = "api.openai.com"
+OPENAI_ORIGIN = "https://api.openai.com:443"
 
 CHOOSE_COMMAND = "poppy autocapture model"
 
@@ -146,11 +147,12 @@ def is_loopback(host: str) -> bool:
     return address.is_loopback or address.is_unspecified
 
 
-def _key_for(host: str, cfg: PoppyConfig) -> str | None:
-    # "" marks a key being cleared, so the keychain copy must not stand in for it.
-    cleared = cfg.consolidate_api_key == ""
-    key = os.environ.get(CONSOLIDATE_KEY.env) if cleared else resolve_stored_key(CONSOLIDATE_KEY, cfg)
-    if not key and host == OPENAI_HOST:
+def _key_for(base_url: str, cfg: PoppyConfig) -> str | None:
+    origin = model_address_origin(base_url)
+    key = os.environ.get(CONSOLIDATE_KEY.env)
+    if not key and cfg.consolidate_key_origin == origin:
+        key = resolve_stored_key(CONSOLIDATE_KEY, cfg)
+    if not key and origin == OPENAI_ORIGIN:
         # Set for OpenAI, so it may go to OpenAI and nowhere else.
         key = os.environ.get("OPENAI_API_KEY")
     return key or None
@@ -175,20 +177,16 @@ def resolve_choice(model: str | None, base_url: str | None, cfg: PoppyConfig) ->
         return None, f"no model is set for {host}"
     local = is_loopback(host)
     # A local server may want a key as well, so a stored one is still sent to it.
-    api_key = _key_for(host, cfg)
+    api_key = _key_for(base_url, cfg)
     if not api_key and not local:
+        if cfg.consolidate_key_origin == model_address_origin(base_url):
+            return None, f"the saved key for {host} cannot be read from the keychain in this session"
         return None, f"{host} needs a key"
     return ChosenModel(model=model, base_url=base_url, host=host, is_local=local, api_key=api_key), None
 
 
 def _current_choice(cfg: PoppyConfig) -> tuple[ChosenModel | None, str | None]:
     settings = resolved_consolidate_settings(cfg)
-    if cfg.consolidate_base_url and model_address_host(settings.base_url) != model_address_host(
-        cfg.consolidate_base_url
-    ):
-        # POPPY_CONSOLIDATE_BASE_URL points at another host than the one the saved
-        # key was given for, so that key must not follow it there.
-        cfg = replace(cfg, consolidate_api_key="")
     return resolve_choice(settings.model, settings.base_url, cfg)
 
 

@@ -286,13 +286,14 @@ poppy autocapture model --clear                          # remove the choice and
   machine; Poppy warns you before you choose one.
 - The key is stored like the Trags key: in the operating system's keychain, or in
   `config.json` (readable only by you) when no keychain can be used. It belongs to
-  one address, so moving to another host removes it.
+  one address, so Poppy never sends it to another one, and removes it when you
+  change the address.
 - Choosing a model does not turn capture on. That still needs your consent.
 - `OPENAI_API_KEY` is used only when the address is `api.openai.com`, and
   `OPENAI_BASE_URL` is ignored. They were set for other programs.
 
-The same rule covers conflict checks. During capture, the receiver that read the
-chat also compares new memories with the ones you have. When an agent saves a
+The same rule covers conflict checks, which compare a new memory with the ones you
+have. During capture they use the chat's own tool, or the model you chose. When an agent saves a
 memory with a conflict check, the tool of its app is used, or the model you chose.
 `poppy remember` in a terminal belongs to no app, so its check uses only the model
 you chose. With neither, the check is skipped, the memory is still saved, and Poppy

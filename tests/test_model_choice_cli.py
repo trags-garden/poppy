@@ -191,7 +191,7 @@ def test_it_says_what_an_unfinished_choice_is_missing(run, store) -> None:
 
 def test_it_says_when_the_environment_overrides_the_choice(run, store, monkeypatch) -> None:
     monkeypatch.setenv("POPPY_CONSOLIDATE_MODEL", "from-env")
-    result = run("autocapture", "model", "--url", LOCAL, "--model", "qwen3:8b")
+    result = run("autocapture", "model")
     assert "POPPY_CONSOLIDATE_MODEL is set in your environment" in result.output
 
 
@@ -242,51 +242,98 @@ def test_moving_to_a_local_server_drops_the_old_key(run, store) -> None:
     assert chosen is not None and chosen.api_key is None
 
 
-def test_a_key_from_before_addresses_were_required_stays_with_openai(run, store) -> None:
-    """Earlier versions sent a key without an address to OpenAI, so it is OpenAI's key."""
+def test_an_old_key_without_an_address_goes_nowhere(run, store) -> None:
+    """Earlier versions could have sent it to OpenAI or to OPENAI_BASE_URL, so nobody can say whose it is."""
     save_config(PoppyConfig(poppy_dir=store, consolidate_model="gpt-test", consolidate_api_key=KEY))
-    assert run("autocapture", "model", "--url", OTHER).exit_code != 0
-    kept = run("autocapture", "model", "--url", "https://api.openai.com/v1")
-    assert kept.exit_code == 0, kept.output
-    assert _stored(store) == KEY
+    for url in (OTHER, "https://api.openai.com/v1"):
+        assert run("autocapture", "model", "--url", url).exit_code != 0
+    result = run("config", "set", "consolidate-base-url", "https://api.openai.com/v1")
+    assert "removed" in result.output
+    assert chosen_model(load_config(store)) is None
+    assert _stored(store) is None
 
 
-@pytest.mark.parametrize("url", [OTHER, ""])
+def test_an_old_key_saved_with_its_address_keeps_working(store) -> None:
+    store.joinpath("config.json").write_text(
+        json.dumps({"consolidate_model": "m", "consolidate_base_url": HOSTED, "consolidate_api_key": KEY})
+    )
+    assert chosen_model(load_config(store)).api_key == KEY
+    assert KEY not in store.joinpath("config.json").read_text()
+    assert chosen_model(load_config(store)).api_key == KEY
+
+
+@pytest.mark.parametrize("url", [OTHER, "http://llm.test/v1", "https://llm.test:8443/v1", ""])
 def test_config_set_drops_the_key_when_the_address_moves(run, store, url) -> None:
     _choose_hosted(run)
     result = run("config", "set", "consolidate-base-url", url)
     assert result.exit_code == 0, result.output
-    assert "Cleared consolidate-api-key" in result.output
+    assert "so it was removed" in result.output
     assert _stored(store) is None
 
 
-def test_config_set_keeps_a_key_set_just_before_the_first_address(run, store) -> None:
-    run("config", "set", "consolidate-api-key", KEY)
+def test_config_set_takes_a_key_only_for_an_address(run, store) -> None:
+    refused = run("config", "set", "consolidate-api-key", KEY)
+    assert refused.exit_code != 0
+    assert "A key belongs to one address" in refused.output
+
     run("config", "set", "consolidate-base-url", HOSTED)
-    assert _stored(store) == KEY
+    run("config", "set", "consolidate-model", "m")
+    run("config", "set", "consolidate-api-key", KEY)
+    assert chosen_model(load_config(store)).api_key == KEY
 
 
+@pytest.mark.parametrize("failure", ["delete refused", "no keychain in this session"])
 @pytest.mark.parametrize(
     "command",
     [
-        ("config", "set", "consolidate-base-url", OTHER),
+        ("config", "set", "consolidate-base-url", "http://localhost:11434/v1"),
         ("autocapture", "model", "--url", LOCAL, "--model", "qwen3:8b"),
     ],
 )
-def test_the_address_does_not_move_while_the_old_key_survives(run, store, monkeypatch, command) -> None:
+def test_a_key_that_survives_in_the_keychain_is_never_sent_elsewhere(run, store, monkeypatch, command, failure) -> None:
     from poppy.errors import KeychainUnavailable
 
     _choose_hosted(run)
 
-    def refuse(_account):
-        raise KeychainUnavailable("interaction not allowed")
+    def refuse(*_args):
+        raise KeychainUnavailable("not in this session")
 
-    monkeypatch.setattr(keychain, "delete_secret", refuse)
-    result = run(*command)
+    with monkeypatch.context() as session:
+        session.setattr(keychain, "delete_secret", refuse)
+        if failure != "delete refused":
+            session.setattr(keychain, "available", lambda: False)
+            session.setattr(keychain, "get_secret", refuse)
+        result = run(*command)
+        assert result.exit_code == 0, result.output
+        assert "Poppy no longer uses it" in result.output
 
+    assert _stored(store) == KEY, "the old entry is still there"
+    chosen = chosen_model(load_config(store))
+    assert chosen is not None and chosen.is_local and chosen.api_key is None
+
+
+def test_an_unreadable_keychain_is_not_reported_as_a_missing_key(run, store, no_keychain, monkeypatch) -> None:
+    config = PoppyConfig(poppy_dir=store, consolidate_model="m", consolidate_base_url=HOSTED)
+    config.consolidate_key_origin = "https://llm.test:443"
+    save_config(config)
+    assert "cannot be read from the keychain" in run("autocapture", "status").output
+
+
+@pytest.mark.parametrize("name", ["POPPY_CONSOLIDATE_BASE_URL", "POPPY_CONSOLIDATE_MODEL"])
+def test_a_choice_the_environment_would_overrule_is_refused(run, store, monkeypatch, name) -> None:
+    monkeypatch.setenv(name, HOSTED)
+    result = run("autocapture", "model", "--url", LOCAL, "--model", "qwen3:8b")
     assert result.exit_code != 0
-    assert "Could not remove consolidate-api-key" in result.output
-    assert _choice(store) == ("big-model", HOSTED)
+    assert name in result.output
+    assert _choice(store) == (None, None)
+
+
+def test_clear_does_not_claim_the_environments_choice_is_gone(run, store, monkeypatch) -> None:
+    monkeypatch.setenv("POPPY_CONSOLIDATE_BASE_URL", LOCAL)
+    monkeypatch.setenv("POPPY_CONSOLIDATE_MODEL", "from-env")
+    result = run("autocapture", "model", "--clear")
+    assert "Chosen model: from-env at localhost:11434" in result.output
+    assert "not sent or saved" not in result.output
 
 
 # --- key storage ------------------------------------------------------------
@@ -305,6 +352,7 @@ def test_a_plaintext_key_moves_out_of_the_file_on_load(store) -> None:
 
 def test_the_two_stored_keys_do_not_mix(run, store) -> None:
     run("config", "set", "trags-api-key", "usr_other")
+    run("config", "set", "consolidate-base-url", HOSTED)
     run("config", "set", "consolidate-api-key", KEY)
     assert resolve_trags_api_key(load_config(store)) == "usr_other"
     run("config", "set", "trags-api-key", "")
@@ -312,6 +360,7 @@ def test_the_two_stored_keys_do_not_mix(run, store) -> None:
 
 
 def test_config_set_reports_the_keychain_and_never_the_key(run, store) -> None:
+    run("config", "set", "consolidate-base-url", HOSTED)
     result = run("config", "set", "consolidate-api-key", KEY)
     assert result.exit_code == 0, result.output
     assert "Set consolidate-api-key (stored in the OS keychain, not config.json)." in result.output

@@ -91,6 +91,10 @@ class PoppyConfig:
     consolidate_model: str | None = None
     consolidate_base_url: str | None = None
     consolidate_api_key: str | None = None
+    # The address the stored key was given for, as scheme, host and port. The key
+    # is only ever sent there, even if an old copy survives in a keychain this
+    # session cannot reach. None means the key may not be used at all.
+    consolidate_key_origin: str | None = None
     # Consent and default-on precedence: pending | granted |
     # denied. Migrated from the legacy consolidate_enabled bool on load; managed
     # by `poppy autocapture` and the setup prompt. Both granted and denied persist.
@@ -145,6 +149,14 @@ class PoppyConfig:
     # could not tell whether the install synced there (see _pin_legacy_api_url).
     # Saves then leave the URL out, so the guess never reaches disk.
     _api_url_provisional: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self._bind_model_key()
+
+    def _bind_model_key(self) -> None:
+        """Tie a key that came together with an address to that address."""
+        if self.consolidate_api_key and self.consolidate_base_url and self.consolidate_key_origin is None:
+            self.consolidate_key_origin = model_address_origin(self.consolidate_base_url)
 
     def set(self, key: str, value: str) -> object:
         """Parse and apply a `config set` value; returns the parsed value."""
@@ -357,6 +369,34 @@ def model_address_host(value: str) -> str | None:
     if "\\" in value or any(char.isspace() or ord(char) < 32 for char in value):
         return None
     return host
+
+
+def model_address_origin(value: str) -> str | None:
+    """Scheme, host and port of a model address: what a key belongs to.
+
+    Another port can be another service, and http instead of https would send the
+    key in the clear, so the host alone is not enough.
+    """
+    host = model_address_host(value)
+    if host is None:
+        return None
+    url = urlsplit(value)
+    port = url.port or (443 if url.scheme == "https" else 80)
+    return f"{url.scheme}://{host.lower().removesuffix('.')}:{port}"
+
+
+def _apply_consolidate_base_url(config: "PoppyConfig", value: object) -> None:
+    config.consolidate_base_url = str(value)
+    # Also drops a key with no recorded address: nobody can say whose it is.
+    if config.consolidate_key_origin is None or config.consolidate_key_origin != model_address_origin(str(value)):
+        config.consolidate_api_key = ""
+        config.consolidate_key_origin = None
+
+
+def _apply_consolidate_api_key(config: "PoppyConfig", value: object) -> None:
+    config.consolidate_api_key = str(value)
+    address = resolved_consolidate_settings(config).base_url
+    config.consolidate_key_origin = model_address_origin(address) if value and address else None
 
 
 def _parse_consolidate_base_url(value: str, key: str) -> str:
@@ -650,13 +690,16 @@ _REGISTRY: tuple[ConfigKey, ...] = (
         settings_name="consolidate-base-url",
         default=None,
         parse=_parse_consolidate_base_url,
+        apply=_apply_consolidate_base_url,
     ),
     _key(
         "consolidate_api_key",
         settings_name="consolidate-api-key",
         parse=_parse_str,
+        apply=_apply_consolidate_api_key,
         save=_stored_key_save(CONSOLIDATE_KEY),
     ),
+    _key("consolidate_key_origin", default=None),
     _key("consent", default="pending", save=_default_save("consent", "pending", _identity), load=_load_consent),
     _key(
         "disabled_projects",
@@ -1256,6 +1299,8 @@ def load_config(poppy_dir: Path | None = None, *, _locked: bool = False) -> Popp
         data = _read_config_data(config_path)
         for entry in _REGISTRY:
             entry.load(config, data)
+        # A key saved by a version that did not record this.
+        config._bind_model_key()
     _pin_legacy_api_url(config, data, _locked=_locked)
     # Transparent one-time upgrade: relocate any plaintext keys into the keychain
     # and scrub them from the file. No-op once migrated, or on headless hosts.

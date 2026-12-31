@@ -19,7 +19,9 @@ from poppy.config import (
     config_key,
     load_config,
     model_address_host,
+    model_address_origin,
     parse_setting,
+    resolved_consolidate_settings,
     update_config,
 )
 from poppy.engine.interface import RetrievalEngine
@@ -783,34 +785,25 @@ def _report_stored_key(key: StoredKey, poppy_dir: Path, *, cleared: bool) -> Non
         click.echo(f"Note: {key.env} is set in your environment and overrides the stored key.")
 
 
-def _model_host_changes(config: PoppyConfig, url: str) -> bool:
-    """Whether ``url`` is another host than the one the saved model key was given for."""
-    from poppy.capture.backend import OPENAI_HOST
-
-    # A key saved without an address was meant for OpenAI: that is where earlier
-    # versions sent it.
-    current = model_address_host(config.consolidate_base_url or "") or OPENAI_HOST
-    return current != model_address_host(url)
-
-
-def _forget_model_key(config: PoppyConfig) -> None:
-    """Remove the saved model key, failing loudly if a copy may be left behind.
-
-    A key was given for one host. It has to be gone before the address changes,
-    or the next chat would carry it to a different company.
-    """
+def _has_model_key(config: PoppyConfig) -> bool:
     from poppy.config import stored_key_location
 
-    poppy_dir = config.poppy_dir
-    location = stored_key_location(CONSOLIDATE_KEY, poppy_dir)
-    first_choice = not (config.consolidate_model or config.consolidate_base_url)
-    # A session that cannot read the keychain (over SSH, say) cannot rule out a
-    # key, but nothing suggests one exists when no model was ever set.
-    if location == "none" or (location == "keychain-unreadable" and first_choice):
-        return
-    click.echo("The saved model key was given for another address, so it is removed.")
-    update_config(poppy_dir, lambda current: setattr(current, CONSOLIDATE_KEY.attr, ""))
-    _report_stored_key(CONSOLIDATE_KEY, poppy_dir, cleared=True)
+    location = stored_key_location(CONSOLIDATE_KEY, config.poppy_dir)
+    return bool(config.consolidate_key_origin) or location in ("keychain", "config-file")
+
+
+def _note_dropped_model_key(poppy_dir: Path) -> None:
+    """Say that the key for the previous address is gone, or at least out of use."""
+    from poppy import keychain
+    from poppy.config import stored_key_outcome
+
+    if stored_key_outcome(CONSOLIDATE_KEY, poppy_dir) == keychain.PROBE_OK:
+        click.echo("The saved key was for another address, so it was removed.")
+    else:
+        click.echo(
+            "The saved key was for another address, so Poppy no longer uses it. This session could not "
+            "remove it from the OS keychain; a 'poppy-memory' item may be left in your keychain manager."
+        )
 
 
 @cli.group()
@@ -847,12 +840,17 @@ def config_set(key: str, value: str):
         except telemetry.TelemetryChoiceError as exc:
             raise click.ClickException(str(exc)) from exc
     else:
-        if key == "consolidate-base-url":
-            config = load_config(poppy_dir)
-            # Setting the first address keeps a key that was just set for it.
-            if config.consolidate_base_url and _model_host_changes(config, value):
-                _forget_model_key(config)
+        before = load_config(poppy_dir)
+        if key == CONSOLIDATE_KEY.setting and value and not resolved_consolidate_settings(before).base_url:
+            raise click.ClickException(
+                "A key belongs to one address, and none is set. Run `poppy autocapture model`, "
+                "or set consolidate-base-url first."
+            )
+        had_model_key = key == "consolidate-base-url" and _has_model_key(before)
         update_config(poppy_dir, lambda config: entry.apply(config, parsed))
+        if had_model_key:
+            if load_config(poppy_dir).consolidate_key_origin is None:
+                _note_dropped_model_key(poppy_dir)
     if key in STORED_KEYS:
         _report_stored_key(STORED_KEYS[key], poppy_dir, cleared=value == "")
         return
@@ -1576,14 +1574,14 @@ def _save_model_choice(config: PoppyConfig, *, url: str, model: str, key: str | 
     if not url or not model:
         raise click.UsageError("Give both an address (--url) and a model name (--model).")
     poppy_dir = config.poppy_dir
-    host_changes = _model_host_changes(config, url)
+    origin = model_address_origin(url)
     candidate = copy.copy(config)
-    if key or host_changes:
-        candidate.consolidate_api_key = key or ""
+    if key:
+        candidate.consolidate_api_key, candidate.consolidate_key_origin = key, origin
     chosen, problem = backend.resolve_choice(model, url, candidate)
     if chosen is None and ask:
         key = click.prompt(f"Key for {model_address_host(url)}", hide_input=True).strip()
-        candidate.consolidate_api_key = key
+        candidate.consolidate_api_key, candidate.consolidate_key_origin = key, origin
         chosen, problem = backend.resolve_choice(model, url, candidate)
     if chosen is None:
         raise click.ClickException(f"Nothing was saved: {problem}. Pass the key on standard input with --key-stdin.")
@@ -1594,28 +1592,31 @@ def _save_model_choice(config: PoppyConfig, *, url: str, model: str, key: str | 
         click.echo("Nothing was changed.")
         return
 
-    if host_changes and not key:
-        _forget_model_key(config)
+    drops_key = not key and config.consolidate_key_origin != origin and _has_model_key(config)
 
     def apply(current: PoppyConfig) -> None:
-        current.consolidate_base_url = url
+        config_key("consolidate-base-url").apply(current, url)
         current.consolidate_model = model
         if key:
-            current.consolidate_api_key = key
+            current.consolidate_api_key, current.consolidate_key_origin = key, origin
 
     update_config(poppy_dir, apply)
     click.echo("✓ Model saved.")
     if key:
         _report_stored_key(CONSOLIDATE_KEY, poppy_dir, cleared=False)
-    _note_model_env_overrides()
+    elif drops_key:
+        _note_dropped_model_key(poppy_dir)
     if policy.effective_consent(config) is not policy.Consent.GRANTED:
         click.echo("Automatic capture is not on yet. Run `poppy autocapture on --global` to turn it on.")
 
 
+def _model_env_overrides() -> list[str]:
+    return [n for n in ("POPPY_CONSOLIDATE_MODEL", "POPPY_CONSOLIDATE_BASE_URL") if os.environ.get(n)]
+
+
 def _note_model_env_overrides() -> None:
-    for name in ("POPPY_CONSOLIDATE_MODEL", "POPPY_CONSOLIDATE_BASE_URL"):
-        if os.environ.get(name):
-            click.echo(f"Note: {name} is set in your environment and overrides the saved choice.")
+    for name in _model_env_overrides():
+        click.echo(f"Note: {name} is set in your environment and overrides the saved choice.")
 
 
 def _clear_model_choice(poppy_dir: Path) -> None:
@@ -1627,10 +1628,12 @@ def _clear_model_choice(poppy_dir: Path) -> None:
         current.consolidate_model = None
         current.consolidate_base_url = None
         current.consolidate_api_key = ""
+        current.consolidate_key_origin = None
 
     update_config(poppy_dir, clear)
-    click.echo("Removed your model choice. Chats from an app whose own tool is missing are not sent or saved.")
+    click.echo("Removed the saved model choice.")
     _note_model_env_overrides()
+    click.echo(_model_choice_text(load_config(poppy_dir)))
     if had_key:
         _report_stored_key(CONSOLIDATE_KEY, poppy_dir, cleared=True)
 
@@ -1665,7 +1668,7 @@ def _ask_for_model(config: PoppyConfig) -> None:
     )
     model = click.prompt("Name of the model").strip()
     key = None
-    if kind == "hosted" and not _model_host_changes(config, url) and backend.resolve_choice(model, url, config)[0]:
+    if kind == "hosted" and backend.resolve_choice(model, url, config)[0]:
         key = click.prompt(
             "Key (press Enter to keep the one you have)", hide_input=True, default="", show_default=False
         )
@@ -1698,10 +1701,18 @@ def autocapture_model(url: str | None, model_name: str | None, key_stdin: bool, 
     if not changing:
         click.echo(_model_choice_text(config))
         _note_model_env_overrides()
-        if ask:
+        if ask and not _model_env_overrides():
             _ask_for_model(config)
         return
 
+    overrides = _model_env_overrides()
+    if overrides:
+        # The environment would win, so chats would go somewhere other than the
+        # place about to be confirmed.
+        raise click.ClickException(
+            f"Nothing was changed: {' and '.join(overrides)} in your environment decides where chats go. "
+            "Unset it and run this again."
+        )
     url = (config.consolidate_base_url or "") if url is None else url.strip()
     model = (config.consolidate_model or "" if model_name is None else model_name).strip()
     url = _parse_model_url(url)
@@ -1944,7 +1955,7 @@ def _set_up_capture(app: str, *, assume_yes: bool, hooks: bool = True) -> None:
     if backend.own_tool(app) or backend.chosen_model(config):
         return
     click.echo(f"\n{backend.saving_off_text(app, config)}")
-    if sys.stdin.isatty() and not assume_yes:
+    if sys.stdin.isatty() and not assume_yes and not _model_env_overrides():
         _ask_for_model(config)
 
 
