@@ -142,8 +142,15 @@ class PoppyConfig:
     # --- Per-project capture off switch -------------------------
 
     def is_project_disabled(self, project: str | None) -> bool:
-        """Whether auto-capture is disabled for ``project`` (None never matches)."""
-        return bool(project) and project in self.disabled_projects
+        """Whether auto-capture is disabled for ``project`` (None never matches).
+
+        In a git worktree, an entry with the worktree's folder name also counts:
+        earlier versions saved the choice under that name, and capture must not
+        come back on by itself after an update.
+        """
+        return bool(project) and (
+            project in self.disabled_projects or getattr(project, "worktree_folder", None) in self.disabled_projects
+        )
 
     def disable_project(self, project: str) -> bool:
         """Add ``project`` to the capture deny-list. Returns True if newly added."""
@@ -154,9 +161,11 @@ class PoppyConfig:
 
     def enable_project(self, project: str) -> bool:
         """Remove ``project`` from the capture deny-list. Returns True if it was set."""
-        if project not in self.disabled_projects:
+        names = {project, getattr(project, "worktree_folder", None)}
+        kept = [name for name in self.disabled_projects if name not in names]
+        if len(kept) == len(self.disabled_projects):
             return False
-        self.disabled_projects.remove(project)
+        self.disabled_projects = kept
         return True
 
 

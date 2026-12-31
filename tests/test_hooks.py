@@ -550,6 +550,107 @@ def test_project_from_cwd_walks_up_to_marker(tmp_path):
     assert project_from_cwd(str(deep)) == "myrepo"
 
 
+def _worktree(tmp_path, folder: str = "fix-login") -> Path:
+    """A real repository named myrepo with one linked worktree; returns the worktree."""
+    import subprocess
+
+    main = tmp_path / "myrepo"
+    worktree = main / ".worktrees" / folder
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", str(main)]
+    main.mkdir()
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "first"], check=True)
+    subprocess.run([*git, "worktree", "add", "-q", str(worktree)], check=True, capture_output=True)
+    return worktree
+
+
+def test_project_from_cwd_counts_a_worktree_as_its_main_checkout(tmp_path):
+    from poppy.project import project_from_cwd
+
+    worktree = _worktree(tmp_path)
+    (worktree / "src").mkdir()
+    (worktree / "web").mkdir()
+    (worktree / "web" / "package.json").write_text("{}")
+
+    assert project_from_cwd(str(worktree)) == "myrepo"
+    assert project_from_cwd(str(worktree / "src")) == "myrepo"
+    # A nested project keeps its own name, as it does in the main checkout.
+    assert project_from_cwd(str(worktree / "web")) == "web"
+
+
+@pytest.mark.parametrize("pointer", ["gitdir: ../.git/modules/lib", "gitdir: /missing", "", "not a pointer"])
+def test_project_from_cwd_keeps_the_folder_name_when_git_file_is_not_a_worktree(tmp_path, pointer):
+    """Submodules and broken worktrees also have a .git file."""
+    from poppy.project import project_from_cwd
+
+    (tmp_path / ".git" / "modules" / "lib").mkdir(parents=True)
+    folder = tmp_path / "lib"
+    folder.mkdir()
+    (folder / ".git").write_text(pointer)
+    assert project_from_cwd(str(folder)) == "lib"
+
+
+@_ALL_HOOKS
+def test_hooks_in_a_worktree_show_the_main_project_and_its_own_older_memories(tmp_path, monkeypatch, command, fields):
+    monkeypatch.setenv("POPPY_DIR", str(tmp_path))
+    monkeypatch.setenv("POPPY_CONSOLIDATE", "1")
+    worktree = _worktree(tmp_path)
+    _seed_seed_engine(tmp_path, content="main pins asyncpg below 0.30", project="myrepo")
+    _seed_seed_engine(tmp_path, content="this branch drops asyncpg", project="fix-login")
+    _seed_seed_engine(tmp_path, content="client A runs asyncpg on staging", project="client-a")
+
+    payload = json.dumps({"cwd": str(worktree), "session_id": "s1", **fields})
+    result = CliRunner().invoke(hook, [command], input=payload)
+    assert result.exit_code == 0
+    context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+
+    assert "main pins asyncpg" in context
+    assert "this branch drops asyncpg" in context
+    assert "client A" not in context
+    if command == "session-start":
+        assert "2 memories for this project" in context
+
+
+def test_older_worktree_memories_do_not_crowd_out_the_main_project(tmp_path, monkeypatch):
+    monkeypatch.setenv("POPPY_DIR", str(tmp_path))
+    worktree = _worktree(tmp_path)
+    for n in range(8):
+        _seed_seed_engine(tmp_path, content=f"old branch note {n} about asyncpg", project="fix-login")
+    _seed_seed_engine(tmp_path, content="main pins asyncpg below 0.30", project="myrepo")
+
+    payload = json.dumps({"cwd": str(worktree), "session_id": "s1", "prompt": "which asyncpg version do we use"})
+    result = CliRunner().invoke(hook, ["user-prompt-submit"], input=payload)
+
+    assert "main pins asyncpg" in result.stdout
+    assert "old branch note" in result.stdout
+
+
+@pytest.mark.parametrize("saved_as", ["myrepo", "fix-login"])
+def test_capture_off_holds_in_a_worktree(tmp_path, saved_as):
+    """Both the main project's switch and one saved under the worktree's own name."""
+    from poppy.config import PoppyConfig
+    from poppy.project import project_from_cwd
+
+    project = project_from_cwd(str(_worktree(tmp_path)))
+    config = PoppyConfig(poppy_dir=tmp_path)
+    config.disable_project(saved_as)
+
+    assert config.is_project_disabled(project)
+    assert config.enable_project(project) is True
+    assert not config.is_project_disabled(project)
+    assert config.disabled_projects == []
+
+
+def test_memories_captured_in_a_worktree_are_stored_under_the_main_project(tmp_path):
+    from poppy.engine.seed import SeedEngine
+    from poppy.project import project_from_cwd
+
+    project = project_from_cwd(str(_worktree(tmp_path)))
+    _seed_seed_engine(tmp_path, content="learned on a branch", project=project)
+
+    assert [m.project for m in SeedEngine(db_path=tmp_path / "memories.db").list_all()] == ["myrepo"]
+
+
 def test_project_from_cwd_canonicalizes_symlink_alias(tmp_path):
     """A repo reached via a differently-named symlink alias must resolve to the
     same project name as its physical path: the per-project capture

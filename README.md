@@ -97,7 +97,8 @@ that was already open does not see Poppy until you quit and reopen it.
   provider plugin instead.
 - **Hooks**: Claude Code, Cursor, and Codex hooks surface relevant memories and
   capture new ones. They look in the current project, then in memories saved
-  without a project, and never in other projects. Claude Code and Cursor use
+  without a project, and never in other projects. A git worktree counts as its
+  main project. Claude Code and Cursor use
   end-of-session and compaction backstops; Codex uses cadence-only capture.
 - **Zero-touch capture**: with your one-time consent, Poppy extracts
   durable memories from your sessions automatically, locally, using the
