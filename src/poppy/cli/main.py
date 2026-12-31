@@ -2170,10 +2170,12 @@ def import_claude_memories(dry_run: bool, projects_dir: Path | None):
         raise click.Abort()
 
     engine = _get_engine()
-    result = _do_import(engine, projects_dir=target, dry_run=dry_run)
+    result = _do_import(engine, projects_dir=target, dry_run=dry_run, tombstones=_sync_tombstones())
 
     verb = "Would import" if dry_run else "Imported"
-    click.echo(f"{verb}: {result.imported}  skipped (already present): {result.skipped}  failed: {result.failed}")
+    click.echo(
+        f"{verb}: {result.imported}  skipped (already present or in Trash): {result.skipped}  failed: {result.failed}"
+    )
     if dry_run and result.paths_imported:
         for path in result.paths_imported[:20]:
             click.echo(f"  + {path}")
@@ -2206,11 +2208,11 @@ def import_hermes_memories_cmd(dry_run: bool, memories_dir: Path | None):
         raise click.Abort()
 
     engine = _get_engine()
-    result = import_hermes_memories(engine, memories_dir=target, dry_run=dry_run)
+    result = import_hermes_memories(engine, memories_dir=target, dry_run=dry_run, tombstones=_sync_tombstones())
 
     verb = "Would import" if dry_run else "Imported"
     count = len(result.paths_imported) if dry_run else result.imported
-    click.echo(f"{verb}: {count}  skipped (already present): {result.skipped}  failed: {result.failed}")
+    click.echo(f"{verb}: {count}  skipped (already present or in Trash): {result.skipped}  failed: {result.failed}")
     if dry_run and result.paths_imported:
         for entry in result.paths_imported[:20]:
             click.echo(f"  + {entry}")

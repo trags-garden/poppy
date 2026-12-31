@@ -213,6 +213,8 @@ def _edit_memory(
     clear_expiry: bool,
     project_unset: bool,
 ) -> EditResult:
+    from poppy.tombstones import stamp_after
+
     existing = engine.get(memory_id)
     if existing is None:
         raise KeyError(f"memory not found: {memory_id}")
@@ -252,7 +254,9 @@ def _edit_memory(
         project=new_project,
         related_to=existing.related_to,
         created_at=existing.created_at,
-        updated_at=datetime.now(timezone.utc),
+        # Later than the version it edits, even when this device's clock is behind
+        # the one that stamped it, or the server would ignore the edit as old.
+        updated_at=stamp_after(existing),
         confidence=existing.confidence,
         expires_at=new_expires,
     )

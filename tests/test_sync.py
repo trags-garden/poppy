@@ -280,10 +280,10 @@ def test_pull_tombstone_blocks_reingest(tmp_path):
 
 
 def test_pull_newer_live_row_wins_over_tombstone(tmp_path):
-    """Re-creating after deletion still works — a genuinely newer live row
-    beats an older tombstone and is ingested."""
+    """Once the server has confirmed the deletion, a live row newer than it means
+    the memory was brought back there, and is ingested."""
     engine, tombstones = _engine_and_tombstones(tmp_path)
-    tombstones.add(_memory("m1", updated=_NOW))  # tombstoned_at = now
+    tombstones.add(_memory("m1", updated=_NOW), sent_to="https://trags.test")  # tombstoned_at = now
     # Incoming live row updated after the local tombstone (re-created elsewhere).
     future = datetime.now(timezone.utc) + timedelta(days=1)
     rows = [memory_to_wire(_memory("m1", updated=future))]
@@ -549,13 +549,13 @@ def test_restore_reaches_cloud_and_survives_the_next_pull(tmp_path, monkeypatch)
 
 
 def test_pull_applies_a_server_side_restore(tmp_path):
-    """The same promise from the other direction: a live row newer than our local
-    tombstone wins, and the stale tombstone is dropped so the UI stops showing the
+    """The same promise from the other direction: a restore newer than our local
+    tombstone wins, even one not sent yet, and the stale tombstone is dropped so the UI stops showing the
     memory as deleted and push cannot re-upload the delete."""
     engine, tombstones = _engine_and_tombstones(tmp_path)
     tombstones.add(_memory("m1", updated=_NOW))  # tombstoned_at = now
     restored_at = datetime.now(timezone.utc) + timedelta(minutes=5)
-    rows = [memory_to_wire(_memory("m1", updated=restored_at))]
+    rows = [{**memory_to_wire(_memory("m1", updated=restored_at)), "restored_at": restored_at.isoformat()}]
     client = _FakeClient(rows=rows)
     state = SyncState()
 
@@ -576,7 +576,8 @@ def test_pull_does_not_clear_a_tombstone_written_during_the_pull(tmp_path):
     engine, tombstones = _engine_and_tombstones(tmp_path)
     t0 = tombstones.add(_memory("m1", updated=_NOW))
     restored_at = datetime.now(timezone.utc) + timedelta(minutes=5)
-    client = _FakeClient(rows=[memory_to_wire(_memory("m1", updated=restored_at))])
+    row = memory_to_wire(_memory("m1", updated=restored_at))
+    client = _FakeClient(rows=[{**row, "restored_at": restored_at.isoformat()}])
     state = SyncState()
 
     real_ingest = engine.ingest
@@ -651,7 +652,9 @@ def test_pull_cleanup_keeps_a_same_tick_replacement_tombstone(tmp_path, monkeypa
 
     engine, tombstones = _engine_and_tombstones(tmp_path)
     t0 = tombstones.add(_memory("m1", updated=_NOW))
-    client = _FakeClient(rows=[memory_to_wire(_memory("m1", updated=datetime.now(timezone.utc)))])
+    restored_at = datetime.now(timezone.utc)
+    row = memory_to_wire(_memory("m1", updated=restored_at))
+    client = _FakeClient(rows=[{**row, "restored_at": restored_at.isoformat()}])
     state = SyncState()
 
     real_ingest = engine.ingest
@@ -661,7 +664,7 @@ def test_pull_cleanup_keeps_a_same_tick_replacement_tombstone(tmp_path, monkeypa
         # engine ever takes keyword arguments sync does not know about.
         real_ingest(memory, **kwargs)
         # Concurrent local delete, landing on the same frozen tombstoned_at.
-        tombstones.add(memory)
+        tombstones.add(memory, tombstoned_at=t0.tombstoned_at)
         engine.delete(memory.id)
 
     engine.ingest = racing_ingest  # type: ignore[method-assign]
@@ -3302,7 +3305,11 @@ def test_dry_run_does_not_send_a_tombstone_replaced_by_pulled_restore(tmp_path):
     engine, tombstones = _engine_and_tombstones(tmp_path)
     tombstones.add(_memory("X", updated=_NOW), tombstoned_at=_NOW + timedelta(seconds=1))
     client = _FakeClient(echo=True)
-    client.rows_by_id["X"] = memory_to_wire(_memory("X", updated=_NOW + timedelta(seconds=2)))
+    restored_at = _NOW + timedelta(seconds=2)
+    client.rows_by_id["X"] = {
+        **memory_to_wire(_memory("X", updated=restored_at)),
+        "restored_at": restored_at.isoformat(),
+    }
     assert (
         sync(engine=engine, tombstones=tombstones, client=client, poppy_dir=tmp_path, dry_run=True).push.sent_tombstones
         == 0
@@ -3899,7 +3906,10 @@ def test_new_wire_shapes_round_trip_through_release_030_peer(tmp_path, kind):
     assert result.pull.errors == result.push.errors == 0
     assert len(client.upserts) == 1
     row = client.upserts[0]
-    # This is the ordinary row shape the 0.3.0 release sends.
+    # A live row also says whether it is a restore; older peers ignore the field.
+    assert ("restored_at" in row) == (kind == "live")
+    assert row.pop("restored_at", None) is None
+    # The rest is the ordinary row shape the 0.3.0 release sends.
     assert row == {
         "id": "shared",
         "content": "content for shared",
@@ -4855,7 +4865,7 @@ def test_local_edit_after_pull_is_not_an_echo(tmp_path, same_timestamp):
     engine.ingest(edited)
     result = push(engine=engine, tombstones=tombstones, client=client, state=load(tmp_path), poppy_dir=tmp_path)
     assert result.sent_live == 1
-    assert client.upserts == [memory_to_wire(edited)]
+    assert client.upserts == [{**memory_to_wire(edited), "restored_at": None}]
 
 
 def test_pulled_tombstone_and_local_deletion_keep_separate_sent_marks(tmp_path, forget_memory):

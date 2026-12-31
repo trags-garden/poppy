@@ -24,6 +24,7 @@ from pathlib import Path
 
 from poppy.engine.interface import RetrievalEngine
 from poppy.models import Memory, Source
+from poppy.tombstones import TombstoneStore
 
 _DELIMITER = "§"
 
@@ -70,7 +71,9 @@ def import_hermes_memories(
     memories_dir: Path | None = None,
     *,
     dry_run: bool = False,
+    tombstones: TombstoneStore | None = None,
 ) -> HermesImportResult:
+    """Import paragraphs once each. Pass ``tombstones`` to leave out what is in Trash."""
     memories_dir = memories_dir or default_hermes_memories_dir()
     if not memories_dir.is_dir():
         return HermesImportResult(imported=0, skipped=0, failed=0, paths_imported=[])
@@ -89,7 +92,11 @@ def import_hermes_memories(
                 # cleanup occupies it. Reading past one would import over it
                 # and make its retained text an ordinary visible memory.
                 # Nothing is shown either way, only counted.
-                if engine.get(memory_id) is not None:
+                # A memory in Trash was forgotten or replaced on purpose, and its
+                # paragraph is still in the file. Importing it would undo that.
+                if engine.get(memory_id) is not None or (
+                    tombstones is not None and tombstones.get(memory_id) is not None
+                ):
                     skipped += 1
                     continue
                 if dry_run:

@@ -304,6 +304,10 @@ def restore(
     trusted for that ordering: an NTP step or a VM resume can put ``now`` behind
     ``tombstoned_at``, so the stamp is ``max(now, tombstoned_at + 1µs)``.
 
+    The restore is also recorded as one (``note_restore``) and pushed with the
+    row. A forget beats any edit, however new, so a later timestamp alone would
+    not bring the memory back on the server or on other devices.
+
     A memory whose own TTL elapsed while it was tombstoned is NOT brought back.
     Restoring it live would either hide it anyway (an expired row is filtered
     from list/retrieve and from push) or, if the expiry were cleared, keep data
@@ -313,7 +317,8 @@ def restore(
     what destroys the last copy. The caller is told the TTL elapsed. A
     still-future expiry is kept exactly as it was.
 
-    Returns a :class:`RestoreResult`; ``found=False`` when no tombstone exists.
+    Returns a :class:`RestoreResult`; ``found=False`` when no tombstone exists,
+    or when the server has already wiped its text and nothing is left to restore.
     """
     from poppy.db import write_gate
     from poppy.tombstones import TombstoneStore
@@ -325,7 +330,7 @@ def restore(
     # the ingest.
     with write_gate(poppy_dir):
         ts = store.get(memory_id)
-        if ts is None:
+        if ts is None or ts.wiped:
             return RestoreResult(found=False)
 
         live = engine.get(memory_id)
@@ -363,6 +368,9 @@ def restore(
             # lose the memory outright, locally and (if the tombstone was already
             # pushed) everywhere. Writing first can only ever leave a duplicate
             # state that the next restore resolves.
+            # The restore mark goes first: a crash after it leaves a mark with no
+            # effect, while a row without it would be deleted again by the next pull.
+            store.note_restore(memory_id, stamp)
             engine.ingest(memory)
 
             # Then clear exactly the tombstone we read. Losing that conditional

@@ -39,6 +39,7 @@ from pathlib import Path
 from poppy.db import write_gate
 from poppy.engine._timestamps import utc_iso
 from poppy.engine.interface import RetrievalEngine
+from poppy.models import Memory
 from poppy.sync.client import (
     TragsAuthError,
     TragsClient,
@@ -53,6 +54,7 @@ from poppy.sync.serializer import (
     is_tombstone,
     live_version,
     memory_to_wire,
+    restore_time,
     tombstone_to_wire,
     wire_to_memory,
 )
@@ -67,7 +69,7 @@ from poppy.sync.state import (
     record_error,
     stamp_error,
 )
-from poppy.tombstones import Tombstone, TombstoneStore
+from poppy.tombstones import WIPED_CONTENT, Tombstone, TombstoneStore, utc
 
 __all__ = [
     "PushResult",
@@ -496,7 +498,10 @@ def push(
         try:
             requests_made += 1
             if kind == "live":
-                client.upsert(memory_to_wire(payload))  # type: ignore[arg-type]
+                # Always sent, even as null: its presence tells the server that
+                # this version marks its restores, so anything else is an edit.
+                restored_at = utc_iso(tombstones.restored_at(payload.id))
+                client.upsert({**memory_to_wire(payload), "restored_at": restored_at})  # type: ignore[arg-type]
                 sent_live += 1
             else:
                 client.upsert(tombstone_to_wire(payload))  # type: ignore[arg-type]
@@ -796,18 +801,6 @@ def push(
     )
 
 
-def _stored_utc(when: datetime) -> datetime:
-    """A stored timestamp as UTC-aware, ready to compare with one off the wire.
-
-    ``TombstoneStore.add`` normalises what it writes, so every record a current
-    client filed carries an offset. One left by an older build can still be naive,
-    and comparing that with an incoming ``deleted_at`` raises ``TypeError`` out of
-    the pull loop — losing the whole cycle over one row. Naive means UTC here: it
-    is the only thing the column has ever held.
-    """
-    return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
-
-
 def _same_deletion_snapshot(record, incoming, deleted_at: datetime, superseded_by: str | None) -> bool:
     """Whether filing this snapshot would leave the Trash row saying what it says.
 
@@ -827,7 +820,7 @@ def _same_deletion_snapshot(record, incoming, deleted_at: datetime, superseded_b
         return False
     stored = record.memory
     if incoming.updated_at != stored.updated_at and not (
-        incoming.updated_at == deleted_at and _stored_utc(stored.updated_at) <= deleted_at
+        incoming.updated_at == deleted_at and utc(stored.updated_at) <= deleted_at
     ):
         return False
     return replace(incoming, updated_at=stored.updated_at) == stored
@@ -858,14 +851,38 @@ def _deletion_already_held(
     """
     if record is None or deleted_at is None:
         return None
-    stored_at = _stored_utc(record.tombstoned_at)
+    stored_at = utc(record.tombstoned_at)
     if deleted_at > stored_at:
         return None
     if deleted_at < stored_at:
         return "stale"
-    if _same_deletion_snapshot(record, incoming, deleted_at, superseded_by):
+    # `kept_at`: this is that deletion, filed with this device's own text because
+    # the server's copy lacks it. Taking the snapshot now would lose that text.
+    if record.kept_at is not None or _same_deletion_snapshot(record, incoming, deleted_at, superseded_by):
         return "echo"
     return None
+
+
+def _only_copy_is_here(local: Memory, incoming: Memory, pulled_version: str | None) -> bool:
+    """Whether filing the server's snapshot of a forgotten memory would lose text.
+
+    True when the server has wiped its text, and when this device holds an edit
+    the server does not have: one never sent, or one it refused because the
+    forget got there first. A row still exactly as it was pulled is no such edit,
+    so there the server's newer snapshot is the better one.
+    """
+    if local.content == WIPED_CONTENT:
+        return False
+    if incoming.content == WIPED_CONTENT:
+        return True
+    if live_version(local) == pulled_version:
+        return False
+    return (local.content, local.memory_type, local.project, local.expires_at) != (
+        incoming.content,
+        incoming.memory_type,
+        incoming.project,
+        incoming.expires_at,
+    )
 
 
 def _apply_pulled_row(
@@ -878,6 +895,7 @@ def _apply_pulled_row(
     remote_url: str,
     tombstone_preview: dict[str, Tombstone | None],
     seen_deletions: list[Tombstone],
+    pulled_version: str | None,
 ) -> str:
     """Decide and apply one pulled row. Caller holds the write gate (unless dry run).
 
@@ -886,6 +904,11 @@ def _apply_pulled_row(
     ``"live"`` (applied). Every local read here happens under
     the same gate as the write it leads to, so no concurrent forget, restore or
     edit can invalidate a decision between the two.
+
+    A deletion is one of two things. A memory a person FORGOT (no
+    ``superseded_by``) stays forgotten until a person restores it, however new an
+    edit is: device clocks disagree, and an offline device says nothing until it
+    is back. A memory that was REPLACED goes by timestamps, like any edit.
     """
     if is_tombstone(row):
         local_live = engine.get(incoming.id)  # type: ignore[attr-defined]
@@ -914,19 +937,33 @@ def _apply_pulled_row(
                 else:
                     seen_deletions.append(existing_record)
             return held
-        # STRICTLY newer keeps the local row. An equal timestamp
+        if superseded_by is None and deleted_at is not None:
+            # Forgotten. Only a restore made here after it keeps the live row.
+            restored_at = tombstones.restored_at(incoming.id)  # type: ignore[attr-defined]
+            if local_live is not None and restored_at is not None and restored_at > deleted_at:
+                return "stale"
+        # Replaced: STRICTLY newer keeps the local row. An equal timestamp
         # lets the DELETION win, matching the server's own rule
         # (migration 032): an equal-timestamp delete of a live row
         # applies. The two must agree, or a row the cloud has already
         # deleted survives here and the next push re-uploads it.
-        if local_live is not None and local_live.updated_at > incoming.updated_at:  # type: ignore[attr-defined]
+        elif local_live is not None and local_live.updated_at > incoming.updated_at:  # type: ignore[attr-defined]
             return "stale"
+        kept_at = None
+        if superseded_by is None:
+            # The memory goes either way. This decides whose text Trash holds.
+            if local_live is not None:
+                if _only_copy_is_here(local_live, incoming, pulled_version):  # type: ignore[arg-type]
+                    incoming, kept_at = local_live, datetime.now(timezone.utc)
+            elif existing_record is not None and existing_record.kept_at is not None:
+                incoming, kept_at = existing_record.memory, existing_record.kept_at
         if dry_run:
             tombstone_preview[incoming.id] = Tombstone(  # type: ignore[attr-defined]
                 memory=incoming,  # type: ignore[arg-type]
                 tombstoned_at=deleted_at or incoming.updated_at,  # type: ignore[attr-defined]
                 superseded_by=superseded_by,
                 sent_remotes={remote_url},
+                kept_at=kept_at,
             )
             return "tombstone"
         if local_live is not None:
@@ -944,16 +981,28 @@ def _apply_pulled_row(
             superseded_by=superseded_by,
             tombstoned_at=deleted_at,
             sent_to=remote_url,
+            kept_at=kept_at,
         )
         return "tombstone"
 
+    restored_at = restore_time(row)
+    local_tomb = tombstones.get(incoming.id)  # type: ignore[attr-defined]
+    # A forget made here that this remote has not confirmed yet. The remote still
+    # has the memory live only because it has not heard, so nothing but a restore
+    # made after the forget may bring it back. Push sends the forget next.
+    if (
+        local_tomb is not None
+        and local_tomb.superseded_by is None
+        and remote_url not in local_tomb.sent_remotes
+        and not (restored_at is not None and restored_at > local_tomb.tombstoned_at)
+    ):
+        return "stale"
     # A local tombstone that is at least as new as the incoming live
     # row is an authoritative delete that push hasn't propagated yet
     # (sync is pull-then-push). Skip the ingest so a forgotten memory
     # cannot resurrect; push will carry the tombstone to the cloud.
     # A genuinely newer live row (re-create after delete) still wins,
     # mirroring the tombstone branch's updated_at comparison.
-    local_tomb = tombstones.get(incoming.id)  # type: ignore[attr-defined]
     if local_tomb is not None and local_tomb.tombstoned_at >= incoming.updated_at:  # type: ignore[attr-defined]
         return "stale"
     # The same rule for a deletion this remote never acknowledged (it refused
@@ -970,6 +1019,10 @@ def _apply_pulled_row(
         if local_tomb is not None:
             tombstone_preview[incoming.id] = None  # type: ignore[attr-defined]
         return "live"
+    if restored_at is not None:
+        # Kept, so an older forget from a device that was offline can't delete
+        # the memory again here either.
+        tombstones.note_restore(incoming.id, restored_at)  # type: ignore[attr-defined]
     engine.ingest(incoming, use_incoming_created_at=True)  # type: ignore[arg-type]
     if local_tomb is not None:
         # The live row won over an older local tombstone: a restore
@@ -1001,7 +1054,8 @@ def pull(
       row with deleted_at set   → tombstones.add(...)     (mirror soft-delete)
                                   + engine.delete(id) if a live row exists
 
-    Skips rows whose updated_at <= local copy's updated_at to avoid clobbering
+    A forgotten memory is deleted here whatever the timestamps say, unless it was
+    restored since. Otherwise skips rows whose updated_at <= local copy's updated_at to avoid clobbering
     locally-newer state (last-writer-wins). Incoming rows are sorted
     ``updated_at`` ASC so the watermark advances contiguously; a parse error
     on any row freezes the watermark so unparsed rows get retried later.
@@ -1099,6 +1153,7 @@ def pull(
                 remote_url=client.base_url.rstrip("/"),
                 tombstone_preview=tombstone_preview,
                 seen_deletions=seen_deletions,
+                pulled_version=remote.pulled_live_versions.get(incoming.id),
             )
         # Even a stale row proves this ID exists. Pulled deletions are marked
         # sent at creation, so their sightings add no pending work.

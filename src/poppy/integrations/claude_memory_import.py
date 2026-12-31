@@ -9,6 +9,7 @@ from pathlib import Path
 
 from poppy.engine.interface import RetrievalEngine
 from poppy.models import Memory, Source
+from poppy.tombstones import TombstoneStore
 
 FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n(.*)$", re.DOTALL)
 
@@ -102,7 +103,9 @@ def import_claude_memories(
     projects_dir: Path | None = None,
     *,
     dry_run: bool = False,
+    tombstones: TombstoneStore | None = None,
 ) -> ImportResult:
+    """Import memory files once each. Pass ``tombstones`` to leave out what is in Trash."""
     projects_dir = projects_dir or default_claude_projects_dir()
     if not projects_dir.is_dir():
         return ImportResult(imported=0, skipped=0, failed=0, paths_imported=[])
@@ -124,7 +127,9 @@ def import_claude_memories(
         # occupies it. Reading past one would import over it and make its
         # retained text an ordinary visible memory. Nothing is shown either
         # way, only counted.
-        if engine.get(memory_id) is not None:
+        # A memory in Trash was forgotten or replaced on purpose, and its file is
+        # still on disk. Importing it again would undo that.
+        if engine.get(memory_id) is not None or (tombstones is not None and tombstones.get(memory_id) is not None):
             skipped += 1
             continue
 
