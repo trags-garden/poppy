@@ -143,11 +143,16 @@ def format_transcript(messages: list[dict[str, str]], char_budget: int = 16000) 
 # Backend 1: Host CLI subprocess
 # ---------------------------------------------------------------------------
 
-# Extraction and dedupe checks are bounded digest work, and this alias keeps
+# Extraction is bounded digest work, and this alias keeps
 # following the current cheap model. It is fixed rather than read from
 # consolidate_model, because that setting names a model on the
 # OpenAI-compatible endpoint, which the claude CLI would reject.
 CLAUDE_CLI_MODEL = "haiku"
+
+# Deciding that an older memory may be hidden needs more judgement than picking
+# memories from a chat: on real memories the small model now and then hid one that
+# was still needed.
+CLAUDE_CLI_VERDICT_MODEL = "sonnet"
 
 # Seconds a host CLI gets to answer. Sized for the big job: a whole transcript
 # window to extract memories from. Callers with a small prompt pass a smaller
@@ -165,7 +170,12 @@ def detect_host_cli(transcript_path: str | None) -> str | None:
 
 
 def call_host_cli(
-    prompt: str, *, cli: str, timeout_s: int = HOST_CLI_TIMEOUT_S, record_health: bool = True
+    prompt: str,
+    *,
+    cli: str,
+    timeout_s: int = HOST_CLI_TIMEOUT_S,
+    record_health: bool = True,
+    claude_model: str | None = None,
 ) -> str | None:
     """Invoke a coding-agent CLI in headless mode. Returns the model's text.
 
@@ -192,7 +202,7 @@ def call_host_cli(
             "--output-format",
             "text",
             "--model",
-            CLAUDE_CLI_MODEL,
+            claude_model or CLAUDE_CLI_MODEL,
             "--setting-sources",
             "",
             "--strict-mcp-config",
@@ -614,6 +624,7 @@ def call_llm(
     parser: Callable[[str], list[dict]] = parse_json_array,
     host_timeout_s: int = HOST_CLI_TIMEOUT_S,
     record_health: bool = True,
+    claude_model: str | None = None,
 ) -> list[dict]:
     """Send the prompt where this chat may go, and parse the JSON array.
 
@@ -624,6 +635,8 @@ def call_llm(
     diagnosable. The default parser extracts durable memories;
     callers requesting another response shape can supply their own parser, and
     callers with a small prompt can shorten ``host_timeout_s`` for both backends.
+
+    ``claude_model`` replaces the default model when that tool is Claude Code.
 
     ``record_health=False`` is for a caller whose timeout is too short to judge
     the backend by. Only a request the OpenAI-compatible endpoint refused is
@@ -638,7 +651,9 @@ def call_llm(
     deadline = time.monotonic() + host_timeout_s
     cli = backend.own_tool(app) if app else detect_host_cli(transcript_path)
     if cli:
-        text = call_host_cli(prompt, cli=cli, timeout_s=host_timeout_s, record_health=record_health)
+        text = call_host_cli(
+            prompt, cli=cli, timeout_s=host_timeout_s, record_health=record_health, claude_model=claude_model
+        )
         if text is None:
             # call_host_cli already logged the failure mode (timeout / rc / OSError).
             pass

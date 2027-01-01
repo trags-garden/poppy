@@ -12,32 +12,30 @@ reconciliation rule designates the supersede-confidence threshold for tuning,
 so it lives here with the rest — one module, one set of tunables to point the
 tuning pass at.
 
-The three automatic-reconciliation tiers, cheapest first:
+The tiers, cheapest first:
 
-1. **Cheap lexical prefilter** (no LLM): a normalized `difflib` similarity score
-   against the same-project / same-type candidates already in the store.
-   - ``sim >= DUPLICATE_THRESHOLD``  → SKIP (clear duplicate).
-   - no candidate ``sim >= AMBIGUOUS_MIN_SIM`` → ADD (clearly new).
-2. **LLM verdict** resolves only the ambiguous middle band, reusing the neighbours
-   the prefilter already fetched (one retrieval pass per candidate).
-   - a single candidate clears ``AUTO_SUPERSEDE_THRESHOLD`` → SUPERSEDE.
+1. **Close memories** (no LLM): the closest memories in the same project, of any
+   kind, because a decision is often saved again later as a fact.
+   - ``sim >= DUPLICATE_THRESHOLD`` with one of them → SKIP (clear duplicate).
+   - nothing close → ADD.
+2. **LLM verdict** for everything else, in one call for the whole batch. Wording
+   is no guide here: a decision and the one that replaced it often share few words.
+   - older memories that clear ``AUTO_SUPERSEDE_THRESHOLD`` → SUPERSEDE.
    - otherwise → ADD.
-3. **Bias to ADD**: whenever the verdict is uncertain we ADD rather than
-   supersede — adding never loses information.
+3. **Bias to ADD**: an older memory that still says something the new one does not
+   stays, and whenever the verdict is uncertain we ADD. Adding never loses
+   information.
 
-The safety net for a wrong SUPERSEDE is reversibility, not review: supersede
-tombstones the old memory through the same 7-day window as a manual delete
-(``poppy.lifecycle.supersede_memory``), so a wrong merge is recoverable.
+The safety net for a wrong SUPERSEDE is reversibility, not review: a replaced
+memory goes to Trash and stays restorable for as long as its replacement exists.
 
 The interactive remember path (the ``poppy remember`` CLI and the MCP ``remember``
 tool) consumes the same verdict interface (``detect_conflicts`` /
 ``pick_auto_supersede``) on purpose, rather than sharing internals by accident.
 
-The lexical prefilter is deliberately engine-agnostic (it works on the baseline
+The duplicate check is deliberately engine-agnostic (it works on the baseline
 FTS engine with no embeddings); embeddings only enter at the neighbour-fetch
-(`find_candidates`, via the engine's `retrieve`). A future tuning pass will use
-a labelled dedup-quality set; until then
-they are conservative — bias to ADD.
+(`find_candidates`, via the engine's `retrieve`).
 """
 
 from __future__ import annotations
@@ -59,54 +57,61 @@ from poppy.models import Filters, Memory
 
 log = logging.getLogger(__name__)
 
-# --- Tier-1 lexical prefilter thresholds ---
-# A candidate at or above this lexical similarity to an existing same-type memory
-# is a clear duplicate — SKIP without spending an LLM call.
+# A candidate at or above this lexical similarity to an existing memory is a clear
+# duplicate — SKIP without spending an LLM call.
 DUPLICATE_THRESHOLD = 0.97
-
-# Below this, the candidate shares too little with anything in the store to be a
-# conflict — ADD without spending an LLM call. The band in between
-# (AMBIGUOUS_MIN_SIM .. DUPLICATE_THRESHOLD) is where the LLM verdict runs.
-AMBIGUOUS_MIN_SIM = 0.50
 
 # --- Tier-2 LLM verdict thresholds ---
 # Minimum retrieval score for a neighbour to be worth showing the LLM verdict.
 CANDIDATE_MIN_SCORE = 0.30
 
-# In the ambiguous band, exactly one candidate must clear this confidence for an
-# auto-supersede; otherwise we bias to ADD. Intentionally conservative — the
-# automatic reconciliation tuning pass points here.
+# An older memory must clear this confidence to be replaced; otherwise it stays.
+# Intentionally conservative.
 AUTO_SUPERSEDE_THRESHOLD = 0.85
 
 # Seconds a verdict gets from the backend, well under the whole-transcript
-# default. A verdict judges one memory against at most DEFAULT_TOP_K neighbours,
-# so it is a small prompt and a slow answer is not worth waiting for. A capture
-# pass runs one verdict per candidate while it holds the session's capture lock,
-# so a slow verdict delays every later capture for that session; a budget covers
-# a whole call_llm rather than each backend it tries. It also keeps
+# default. A capture pass makes one verdict call while it holds the session's
+# capture lock, so a slow verdict delays every later capture for that session; a
+# budget covers a whole call_llm rather than each backend it tries. It also keeps
 # `remember --check-conflicts` from parking a terminal.
 CONFLICT_LLM_TIMEOUT_S = 20
+# The same for a capture pass, which judges all its memories in one call.
+BATCH_LLM_TIMEOUT_S = 60
 
-# How many same-project / same-type neighbours the prefilter / verdict inspect.
-DEFAULT_TOP_K = 5
+# How many close memories of the same project the duplicate check / verdict inspect.
+DEFAULT_TOP_K = 10
+
+# The verdict must see all of an older memory to say that nothing in it is lost, so
+# one longer than this is never offered for replacement.
+MAX_JUDGED_CHARS = 4000
+
+# What an agent is shown after it saves a memory itself. The score is a
+# cross-encoder logit; real repeats and replacements mostly land above 4.
+CLOSE_MIN_SCORE = 3.0
+CLOSE_LIMIT = 3
 
 
 CONFLICT_PROMPT = """\
-You evaluate whether a NEW memory replaces or contradicts EXISTING memories.
+You keep a memory store tidy. Each NEW memory below was just saved. Under it are
+OLDER memories that look close. Decide which OLDER memories should now be hidden.
 
-NEW memory ({memory_type}{project_clause}):
-"{new_content}"
+An OLDER memory can be hidden when a reader of the NEW memory no longer needs it:
+- the NEW memory says the same, or
+- it is no longer true, because the NEW memory changes, reverses or completes it.
+  A proposal, an option or an open question does not change what was decided.
 
-EXISTING memories (same type and project, ranked by similarity):
-{candidates_block}
+It must stay when it holds a detail, reason, instruction, condition or warning that
+the NEW memory does not state and that is still true and useful. It also stays when
+it is about something else, even on the same topic.
 
-Return a strict JSON array (no prose, no markdown). One entry per existing
-memory that is replaced or directly contradicted by NEW. Skip memories that
-merely cover the same topic but state a different fact about a different thing.
+{blocks}
 
-Each entry: {{"id": "<memory id>", "confidence": <0.0-1.0>, "reason": "<short>"}}
+Return a strict JSON array (no prose, no markdown) with one entry per OLDER memory
+that the NEW memory repeats or makes untrue. In "lost", write what is still true and
+useful in the OLDER memory and missing from the NEW one, or "" if there is nothing:
+{{"new": <number of the NEW memory>, "id": "<OLDER memory id>", "lost": "<short, or empty>", "reason": "<short>"}}
 
-If no existing memory is replaced/contradicted, return [].
+If there are none, return [].
 """
 
 
@@ -138,6 +143,8 @@ class Decision:
     # For SUPERSEDE: the existing memory id replaced. For SKIP: the duplicate hit.
     target_id: str | None = None
     reason: str = ""
+    # Further existing memories the same new one replaces.
+    also_replaces: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -167,26 +174,27 @@ def find_candidates(
     top_k: int = DEFAULT_TOP_K,
     min_score: float | None = None,
 ) -> list[Candidate]:
-    """Same project + type candidates: retrieve()-ranked first, recent-fallback after.
+    """The closest memories in the same project: retrieve()-ranked first, recent after.
 
-    No LLM cost. The retrieve() pre-rank narrows the LLM's job; if the engine's
-    text matcher (e.g. baseline FTS5 phrase-only) returns nothing, we top up
-    with the most recent same-project / same-type memories so the LLM still
-    gets a chance to spot a conflict. Filters out the new memory itself.
-    The engine controls whether the default score floor applies; an explicit
-    min_score always takes precedence.
+    No LLM cost. Any kind counts, except that a session summary is only ever
+    compared with other summaries: it records what happened, so a later fact does
+    not make it outdated. If the engine only matched words, we top up with the
+    most recent memories so the LLM still gets a chance to spot a conflict.
+    Filters out the new memory itself. The engine controls whether the default
+    score floor applies; an explicit min_score always takes precedence.
     """
     use_default_floor = min_score is None and engine.apply_candidate_score_floor
-    filters = Filters(project=new_memory.project, memory_type=new_memory.memory_type)
+    filters = Filters(project=new_memory.project, without_project=not new_memory.project)
+    is_summary = new_memory.memory_type == "summary"
     seen: set[str] = {new_memory.id}
     out: list[Candidate] = []
 
     try:
-        scored = engine.retrieve(new_memory.content, filters=filters, limit=top_k * 2)
+        scored = engine.retrieve(new_memory.content, filters=filters, limit=top_k * 4)
     except Exception:
         scored = []
     for s in scored:
-        if s.memory.id in seen:
+        if s.memory.id in seen or (s.memory.memory_type == "summary") != is_summary:
             continue
         floor = CANDIDATE_MIN_SCORE if use_default_floor and not s.keyword_only else min_score
         if floor is not None and s.score is not None and s.score < floor:
@@ -196,6 +204,10 @@ def find_candidates(
         if len(out) >= top_k:
             return out
 
+    if engine.apply_candidate_score_floor and not any(s.keyword_only for s in scored):
+        # Ranked by meaning, so what is missing here is not close.
+        return out
+
     # Top up from list_all when retrieve() didn't yield enough; happens on
     # phrase-only engines (baseline) where the new content shares no contiguous
     # span with existing entries.
@@ -204,7 +216,7 @@ def find_candidates(
     except Exception:
         recent = []
     for m in recent:
-        if m.id in seen:
+        if m.id in seen or (m.memory_type == "summary") != is_summary:
             continue
         out.append(Candidate(memory=m, score=0.0))
         seen.add(m.id)
@@ -213,34 +225,45 @@ def find_candidates(
     return out
 
 
-def _verdict_from_candidates(
-    new_memory: Memory,
-    candidates: list[Candidate],
+def close_memories(engine: RetrievalEngine, memory: Memory) -> list[Memory]:
+    """The older memories that an agent should look at after saving ``memory``.
+
+    No LLM cost: the agent that saved it knows best whether it replaces one.
+    Empty when only words could be compared, because those ranks say nothing
+    about how close two memories are.
+    """
+    found = find_candidates(engine, memory, top_k=CLOSE_LIMIT, min_score=CLOSE_MIN_SCORE)
+    return [c.memory for c in found if c.score >= CLOSE_MIN_SCORE]
+
+
+def _verdicts(
+    batch: list[tuple[Memory, list[Candidate]]],
     *,
     cfg: PoppyConfig,
     app: str | None,
-) -> list[Conflict]:
-    """Run pre-fetched candidates through the consolidation LLM and parse verdicts.
+    timeout_s: int,
+) -> list[list[Conflict]]:
+    """Ask the LLM, in one call, which older memories each new one replaces.
 
-    Split out from ``detect_conflicts`` so the reconciler can reuse the neighbours
-    it already fetched for the lexical prefilter — one ``engine.retrieve`` pass
-    per candidate instead of two. ``app`` picks the tool that judges: the same
-    one that read the chat. Returns [] if there are no candidates or the
-    LLM returns nothing parseable. Does not write.
+    Returns one list per entry of ``batch``, most confident first. ``app`` picks
+    the tool that judges: the same one that read the chat. Everything stays empty
+    when there is nothing to compare or the answer is unusable. Does not write.
     """
-    if not candidates:
-        return []
+    found: list[list[Conflict]] = [[] for _ in batch]
+    batch = [(new, [c for c in older if len(c.memory.content) <= MAX_JUDGED_CHARS]) for new, older in batch]
+    if not any(candidates for _, candidates in batch):
+        return found
 
-    prompt = _build_prompt(new_memory, candidates)
+    prompt = _build_prompt(batch)
     try:
-        from poppy.consolidation import call_llm
+        from poppy.consolidation import CLAUDE_CLI_VERDICT_MODEL, call_llm
     except Exception:
         log.warning("conflict detection: poppy.consolidation unavailable, skipping LLM call")
-        return []
+        return found
 
     # A verdict never speaks for the extraction backend's health. On this much
-    # shorter timeout a slow-but-working CLI would look broken, and three of
-    # those in one capture pass is enough to put a false "every extraction is
+    # shorter timeout a slow-but-working CLI would look broken, and a few of
+    # those are enough to put a false "every extraction is
     # failing" line in front of someone whose capture is fine. The reverse is
     # just as wrong: a fast verdict would clear a genuinely broken CLI's record.
     # The failure is still logged, just not counted.
@@ -250,30 +273,34 @@ def _verdict_from_candidates(
         cfg=cfg,
         app=app,
         parser=parse_llm_response,
-        host_timeout_s=CONFLICT_LLM_TIMEOUT_S,
+        host_timeout_s=timeout_s,
         record_health=False,
+        claude_model=CLAUDE_CLI_VERDICT_MODEL,
     )
-    if not raw:
-        return []
-
-    by_id = {c.memory.id: c.memory for c in candidates}
-    conflicts: list[Conflict] = []
-    for entry in raw:
+    for entry in raw or []:
         if not isinstance(entry, dict):
             continue
-        mid = str(entry.get("id", "")).strip()
-        if mid not in by_id:
-            continue
         try:
-            confidence = float(entry.get("confidence", 0.0))
+            # With one new memory there is no doubt which one is meant.
+            index = 0 if len(batch) == 1 else int(entry.get("new", 0)) - 1
+            # Not asked for, because a model's own number says little; one that
+            # volunteers a low number is still taken at its word.
+            confidence = max(0.0, min(1.0, float(entry.get("confidence", 1.0))))
         except (TypeError, ValueError):
             continue
-        confidence = max(0.0, min(1.0, confidence))
-        reason = str(entry.get("reason", "")).strip()
-        conflicts.append(Conflict(memory=by_id[mid], confidence=confidence, reason=reason))
+        if not 0 <= index < len(batch):
+            continue
+        if str(entry.get("lost") or "").strip():
+            continue  # The older memory still adds something, so both stay.
+        mid = str(entry.get("id", "")).strip()
+        memory = next((c.memory for c in batch[index][1] if c.memory.id == mid), None)
+        if memory is None or any(c.memory.id == mid for c in found[index]):
+            continue
+        found[index].append(Conflict(memory, confidence, str(entry.get("reason", "")).strip()))
 
-    conflicts.sort(key=lambda c: c.confidence, reverse=True)
-    return conflicts
+    for conflicts in found:
+        conflicts.sort(key=lambda c: c.confidence, reverse=True)
+    return found
 
 
 def detect_conflicts(
@@ -287,9 +314,6 @@ def detect_conflicts(
 
     The interface the interactive remember path (the ``poppy remember`` CLI and
     the MCP ``remember`` tool) consumes for its suggest / auto-supersede modes.
-    The reconciler's own ``decide`` does not call this — it reuses the neighbours
-    it already fetched (see ``_verdict_from_candidates``) to avoid a second
-    retrieval.
 
     The memory is judged by the tool of the app it was saved from, or by the
     model the user chose. Raises ``ConflictCheckSkipped`` when there is something
@@ -302,7 +326,7 @@ def detect_conflicts(
         raise ConflictCheckSkipped(
             f"conflict check skipped: no model to compare memories with. Run `{backend.CHOOSE_COMMAND}` to choose one."
         )
-    return _verdict_from_candidates(new_memory, candidates, cfg=cfg, app=app)
+    return _verdicts([(new_memory, candidates)], cfg=cfg, app=app, timeout_s=CONFLICT_LLM_TIMEOUT_S)[0]
 
 
 def pick_auto_supersede(conflicts: list[Conflict]) -> Conflict | None:
@@ -318,21 +342,22 @@ def pick_auto_supersede(conflicts: list[Conflict]) -> Conflict | None:
     return None
 
 
-def _build_prompt(new_memory: Memory, candidates: list[Candidate]) -> str:
-    project_clause = f", project={new_memory.project}" if new_memory.project else ""
-    candidates_block = "\n".join(
-        f'- id={c.memory.id} score={c.score:.2f} content="{_oneline(c.memory.content)}"' for c in candidates
-    )
-    return CONFLICT_PROMPT.format(
-        memory_type=new_memory.memory_type,
-        project_clause=project_clause,
-        new_content=_oneline(new_memory.content),
-        candidates_block=candidates_block,
-    )
+def _build_prompt(batch: list[tuple[Memory, list[Candidate]]]) -> str:
+    blocks = []
+    for number, (new_memory, candidates) in enumerate(batch, 1):
+        if not candidates:
+            continue
+        older = "\n".join(
+            f'- id={c.memory.id} ({c.memory.memory_type}, {c.memory.created_at.date()}) "{_oneline(c.memory.content)}"'
+            for c in candidates
+        )
+        new = f'NEW {number} ({new_memory.memory_type}): "{_oneline(new_memory.content)}"'
+        blocks.append(f"{new}\nOLDER, close to NEW {number}:\n{older}")
+    return CONFLICT_PROMPT.format(blocks="\n\n".join(blocks))
 
 
 def _oneline(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip().replace('"', "'")[:600]
+    return re.sub(r"\s+", " ", text).strip().replace('"', "'")[:MAX_JUDGED_CHARS]
 
 
 def parse_llm_response(text: str) -> list[dict]:
@@ -356,7 +381,7 @@ def parse_llm_response(text: str) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# Tier-1 lexical prefilter + the ADD / SUPERSEDE / SKIP decision
+# Duplicate check + the ADD / SUPERSEDE / SKIP decision
 # ---------------------------------------------------------------------------
 
 
@@ -376,51 +401,47 @@ def _similarity(a: str, b: str) -> float:
 
 def decide(
     engine: RetrievalEngine,
-    candidate: Memory,
+    memories: list[Memory],
     *,
     cfg: PoppyConfig,
     top_k: int = DEFAULT_TOP_K,
     app: str | None = None,
-) -> Decision:
-    """Decide ADD / SUPERSEDE / SKIP for one candidate. Does not write.
+) -> list[Decision]:
+    """Decide ADD / SUPERSEDE / SKIP for each new memory, in order. Does not write.
 
     ``app`` is the app the chat came from. It is passed in rather than read from
     the memory's source, because a chat from an unknown app is stamped with a
     default source that says nothing about where its text may go.
     """
-    # One retrieval pass: fetch neighbours at min_score=0.0 so the lexical
-    # prefilter can catch a near-identical duplicate the engine happened to score
-    # low, and reuse the same neighbours for the LLM verdict below.
-    neighbours = find_candidates(engine, candidate, top_k=top_k, min_score=0.0)
-
-    best_sim = 0.0
-    best_id: str | None = None
-    for n in neighbours:
-        sim = _similarity(candidate.content, n.memory.content)
-        if sim > best_sim:
-            best_sim, best_id = sim, n.memory.id
-
-    # Tier 1a: clear duplicate — skip without an LLM call.
-    if best_sim >= DUPLICATE_THRESHOLD:
-        return Decision(Action.SKIP, candidate, target_id=best_id, reason="duplicate")
-
-    # Tier 1b: clearly new — nothing close enough to conflict, add without an LLM call.
-    if best_sim < AMBIGUOUS_MIN_SIM:
-        return Decision(Action.ADD, candidate, reason="novel")
-
-    # Tier 2: ambiguous band — let the LLM judge, reusing the neighbours already
-    # fetched (no second engine.retrieve). Only a single high-confidence
-    # contradiction/replacement supersedes; everything else biases to ADD.
-    conflicts = _verdict_from_candidates(candidate, neighbours, cfg=cfg, app=app)
-    pick = pick_auto_supersede(conflicts)
-    if pick is not None:
-        return Decision(
-            Action.SUPERSEDE,
-            candidate,
-            target_id=pick.memory.id,
-            reason=pick.reason or "supersedes prior memory",
+    decisions: list[Decision] = []
+    batch: list[tuple[Memory, list[Candidate]]] = []
+    for memory in memories:
+        # min_score=0.0 so the duplicate check can catch a near-identical memory
+        # the engine happened to score low.
+        close = find_candidates(engine, memory, top_k=top_k, min_score=0.0)
+        duplicate = next(
+            (c.memory for c in close if _similarity(memory.content, c.memory.content) >= DUPLICATE_THRESHOLD),
+            # Within one batch only the same text counts: two that differ in a
+            # single word were told apart on purpose.
+            next((m for m, _ in batch if _normalize(m.content) == _normalize(memory.content)), None),
         )
-    return Decision(Action.ADD, candidate, reason="uncertain, bias to add")
+        if duplicate is not None:
+            decisions.append(Decision(Action.SKIP, memory, target_id=duplicate.id, reason="duplicate"))
+            continue
+        decisions.append(Decision(Action.ADD, memory, reason="nothing replaced"))
+        batch.append((memory, close))
+
+    taken: set[str] = set()
+    added = [d for d in decisions if d.action is Action.ADD]
+    for decision, conflicts in zip(added, _verdicts(batch, cfg=cfg, app=app, timeout_s=BATCH_LLM_TIMEOUT_S)):
+        sure = [c for c in conflicts if c.confidence >= AUTO_SUPERSEDE_THRESHOLD and c.memory.id not in taken]
+        if sure:
+            replaced = [c.memory.id for c in sure]
+            taken.update(replaced)
+            decision.action = Action.SUPERSEDE
+            decision.target_id, decision.also_replaces = replaced[0], replaced[1:]
+            decision.reason = sure[0].reason or "supersedes prior memory"
+    return decisions
 
 
 def reconcile_and_ingest(
@@ -432,19 +453,16 @@ def reconcile_and_ingest(
     top_k: int = DEFAULT_TOP_K,
     app: str | None = None,
 ) -> ReconcileSummary:
-    """Reconcile each candidate against the store, then apply the decision.
+    """Decide on every candidate against the store, then apply the decisions.
 
-    Candidates are processed in order and written as they are decided, so a
-    later candidate in the same batch can dedup against an earlier one that was
-    just added (overlapping capture windows must not store the same decision
-    twice). Returns a summary; callers use ``summary.stored`` for the count.
+    Returns a summary; callers use ``summary.stored`` for the count.
     """
     summary = ReconcileSummary()
-    for mem in memories:
-        # Candidates arrive already secret-redacted from orchestrator.build_capture_memories
-        # — redaction happens at construction, the single earliest seam, so
-        # both the store and the local capture journal only ever see masked content.
-        decision = decide(engine, mem, cfg=cfg, top_k=top_k, app=app)
+    # Candidates arrive already secret-redacted from orchestrator.build_capture_memories
+    # — redaction happens at construction, the single earliest seam, so
+    # both the store and the local capture journal only ever see masked content.
+    for decision in decide(engine, memories, cfg=cfg, top_k=top_k, app=app):
+        mem = decision.memory
         summary.decisions.append(decision)
         if decision.action is Action.ADD:
             engine.ingest(mem)
@@ -471,6 +489,11 @@ def reconcile_and_ingest(
                 summary.skipped += 1
                 continue
             summary.superseded += 1
+            if decision.also_replaces:
+                from poppy.write_flow import forget
+
+                for old_id in decision.also_replaces:
+                    forget(engine, poppy_dir, old_id, replaced_by=mem.id)
         else:  # SKIP
             summary.skipped += 1
     return summary

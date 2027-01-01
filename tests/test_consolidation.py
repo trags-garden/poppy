@@ -631,7 +631,7 @@ def test_the_fallback_gets_what_is_left_of_the_budget(monkeypatch, capsys, remot
     monkeypatch.setattr("poppy.consolidation.MIN_FALLBACK_TIMEOUT_S", 0.01)
     timeouts = []
 
-    def cli(prompt, *, cli, timeout_s, record_health=True):
+    def cli(prompt, *, cli, timeout_s, record_health=True, claude_model=None):
         if cli_is_slow:
             time.sleep(timeout_s)
         return None
@@ -1206,3 +1206,16 @@ def test_consolidate_stop_event_stamps_source_from_host_cli(tmp_path, monkeypatc
     memories = engine.list_all(filters=Filters(project="myproj"), limit=10)
     assert len(memories) == 1
     assert memories[0].source.type == "codex"
+
+
+def test_a_verdict_can_ask_claude_for_another_model(monkeypatch):
+    models = []
+
+    def run(cmd, **kwargs):
+        models.append(cmd[cmd.index("--model") + 1])
+        return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    poppy.consolidation.call_host_cli("p", cli="claude")
+    poppy.consolidation.call_host_cli("p", cli="claude", claude_model=poppy.consolidation.CLAUDE_CLI_VERDICT_MODEL)
+    assert models == ["haiku", "sonnet"]

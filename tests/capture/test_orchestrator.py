@@ -26,7 +26,7 @@ from poppy.capture.orchestrator import (
     build_capture_memories,
     run_capture_worker,
 )
-from poppy.capture.reconciler import CONFLICT_LLM_TIMEOUT_S, ReconcileSummary
+from poppy.capture.reconciler import BATCH_LLM_TIMEOUT_S, ReconcileSummary
 from poppy.capture.watermark import get_watermark
 from poppy.config import PoppyConfig
 from poppy.consolidation import HOST_CLI_TIMEOUT_S
@@ -141,12 +141,12 @@ def test_a_long_capture_pass_keeps_its_lock_throughout(tmp_path, monkeypatch):
         with single_flight(tmp_path, "sess") as acquired:
             assert acquired is False, f"lock lost at {clock.elapsed:.0f}s"
 
-    def host(prompt, *, cli, timeout_s, record_health=True):
+    def host(prompt, *, cli, timeout_s, record_health=True, claude_model=None):
         if timeout_s == HOST_CLI_TIMEOUT_S:
             step(HOST_CLI_TIMEOUT_S - 1)
             return json.dumps(items)
-        assert timeout_s == CONFLICT_LLM_TIMEOUT_S
-        step(CONFLICT_LLM_TIMEOUT_S - 1)
+        assert timeout_s == BATCH_LLM_TIMEOUT_S
+        step(BATCH_LLM_TIMEOUT_S - 1)
         verdicts.append(prompt)
         return "[]"
 
@@ -170,7 +170,8 @@ def test_a_long_capture_pass_keeps_its_lock_throughout(tmp_path, monkeypatch):
         assert acquired is True
         outcome = orch.run(_plan(max_items=count))
         step(5)  # bookkeeping after the last candidate
-    assert outcome.stored == len(stored) == len(verdicts) == count
+    assert outcome.stored == len(stored) == count
+    assert len(verdicts) == 1, "one verdict call for the whole pass"
     assert clock.elapsed > 300
 
 

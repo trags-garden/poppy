@@ -78,6 +78,8 @@ async def test_offline_remember_and_recall_recover_without_restart(
         assert _full_row(db_path, "old") is None
         assert TombstoneStore(db_path).get("old").memory.content == "old memory"
 
+    # A plain save also looks for older memories close to it.
+    attempts = 3 if supersede else 4
     cfg = load_config(tmp_path)
     cfg.recall_min_score = 0.99
     save_config(cfg)
@@ -85,7 +87,7 @@ async def test_offline_remember_and_recall_recover_without_restart(
     index = await server.handle_recall_index("hi", project="p1")
     assert [m["id"] for m in recalled["memories"]] == [memory.id]
     assert [m["id"] for m in index["results"]] == [memory.id]
-    assert len(errors) == 3
+    assert len(errors) == attempts
     assert all("ModelUnavailableError" in error for error in errors)
     assert offline_models.reranks == []
     assert "keyword-only" not in capsys.readouterr().err
@@ -95,14 +97,14 @@ async def test_offline_remember_and_recall_recover_without_restart(
         engine.check_models()
     with pytest.raises(ModelUnavailableError):
         daemon._backfill_once(engine, tmp_path)
-    assert len(errors) == 3
+    assert len(errors) == attempts
 
     offline_models.unavailable.clear()
     recovered = await server.handle_recall("hi", project="p1")
     assert [m["id"] for m in recovered["memories"]] == [memory.id]
     assert offline_models.reranks == [("hi", [CONVERSATION])]
     assert engine._conn is conn and server._engine is engine
-    assert len(errors) == 3
+    assert len(errors) == attempts
 
     assert daemon._backfill_once(engine, tmp_path) == 1
     fresh = BloomEngine(tmp_path / "fresh.db", bi_encoder=_FakeBiEncoder(), cross_encoder=_FakeCrossEncoder())

@@ -49,17 +49,19 @@ def engine(tmp_path: Path) -> SeedEngine:
     return SeedEngine(db_path=tmp_path / "memories.db")
 
 
-def test_find_candidates_returns_same_project_and_type(engine: SeedEngine) -> None:
+def test_find_candidates_returns_any_kind_in_the_same_project(engine: SeedEngine) -> None:
     engine.ingest(_mk("a", "use all-MiniLM for embeddings"))
     engine.ingest(_mk("b", "use bge-small for embeddings", project="other"))  # wrong project
-    engine.ingest(_mk("c", "test runner is pytest", memory_type="fact"))  # wrong type
+    engine.ingest(_mk("c", "test runner is pytest", memory_type="fact"))
+    engine.ingest(_mk("d", "session about embeddings", memory_type="summary"))  # a record, not a claim
 
     new = _mk("new", "use bge-large for embeddings instead")
     cands = find_candidates(engine, new, top_k=5, min_score=0.0)
     cand_ids = {c.memory.id for c in cands}
     assert "a" in cand_ids
     assert "b" not in cand_ids
-    assert "c" not in cand_ids
+    assert "c" in cand_ids
+    assert "d" not in cand_ids
 
 
 def test_find_candidates_excludes_self(engine: SeedEngine) -> None:

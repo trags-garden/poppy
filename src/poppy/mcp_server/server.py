@@ -61,6 +61,24 @@ def _truncate_content(content: str, budget: int = CONTEXT_CONTENT_BUDGET) -> str
     return content
 
 
+def _close_note(saved: list[dict]) -> str:
+    """Show an agent the older memories close to what it just saved, and how to hide them."""
+    new_ids = {r["id"] for r in saved}
+    lines = [
+        f"  {m['id']} (close to {r['id']}): {_truncate_content(renderable_memory_fields('fact', m['content'])[1])}"
+        for r in saved
+        for m in r.get("close", [])
+        if m["id"] not in new_ids
+    ]
+    if not lines:
+        return ""
+    return (
+        "\nOlder memories close to it. If a new one makes one of these untrue or already says everything in it, "
+        "call forget with that id and replaced_by set to the new id. Otherwise leave it. "
+        "Read one that ends in … with recall_full first:\n" + "\n".join(lines)
+    )
+
+
 def _parameter_error(exc: ValueError) -> str:
     return str(exc).replace("--ttl", "ttl").replace("--expires-at", "expires_at").replace("--since", "since")
 
@@ -180,6 +198,15 @@ class PoppyMcpServer:
             out = {"id": result.memory.id}
         if conflicts_payload:
             out["conflicts"] = conflicts_payload
+        elif not result.superseded_id:
+            from poppy.capture.reconciler import close_memories
+
+            try:
+                close = await asyncio.to_thread(close_memories, self._engine, result.memory)
+            except Exception:  # The memory is saved; a failed lookup must not look like a failed save.
+                close = []
+            if close:
+                out["close"] = [{"id": m.id, "content": _truncate_content(m.content)} for m in close]
         return out
 
     async def handle_edit(
@@ -369,12 +396,15 @@ class PoppyMcpServer:
         self._record_returned(memories)
         return {"memories": memories, "unknown_ids": unknown_ids}
 
-    async def handle_forget(self, id: str) -> dict:
+    async def handle_forget(self, id: str, replaced_by: str | None = None) -> dict:
         # The core flow tombstones-before-delete (restorable and sync-visible)
         # and triggers autosync on success.
         from poppy.write_flow import forget as _forget
 
-        result = await asyncio.to_thread(_forget, self._engine, self._poppy_dir, id)
+        try:
+            result = await asyncio.to_thread(_forget, self._engine, self._poppy_dir, id, replaced_by=replaced_by)
+        except (KeyError, ValueError) as exc:
+            return {"error": exc.args[0]}
         return {"deleted": result.deleted}
 
     async def handle_consolidate(
@@ -390,6 +420,7 @@ class PoppyMcpServer:
             if not fact.strip():
                 return {"error": f"facts[{index}] must not be empty or whitespace-only"}
         memory_ids = []
+        saved = []
         if session_summary:
             r = await self.handle_remember(
                 content=session_summary, memory_type="summary", project=project, source=source
@@ -398,7 +429,8 @@ class PoppyMcpServer:
         for fact in facts:
             r = await self.handle_remember(content=fact, memory_type="fact", project=project, source=source)
             memory_ids.append(r["id"])
-        return {"memory_ids": memory_ids}
+            saved.append(r)
+        return {"memory_ids": memory_ids, "saved": saved}
 
     async def handle_context(
         self, project: str | None = None, limit: int = 20, current_project: str | None = None
@@ -493,7 +525,7 @@ def create_mcp_server(
             related_to: IDs of related memories (optional)
             ttl: Expire after duration (e.g. "30d", "12h", "1w3d") for time-sensitive facts
             expires_at: ISO-8601 datetime to expire at (mutually exclusive with ttl)
-            supersedes: ID of a memory this one replaces; the old memory is tombstoned (restorable for 7 days)
+            supersedes: ID of a memory this one replaces; the old one moves to Trash and can be restored
             check_conflicts: Dry-run LLM conflict detection only; returns candidates, writes nothing
             auto_supersede: If a high-confidence conflict (>=0.85) is found, supersede that memory
         """
@@ -535,7 +567,7 @@ def create_mcp_server(
         elif cs:
             tail = "; ".join(f"{c['id']}@{c.get('confidence', 0):.2f}" for c in cs[:3])
             base += f"\n  ⚠ may supersede: {tail}"
-        return base
+        return base + _close_note([result])
 
     @mcp.tool()
     async def edit(
@@ -665,13 +697,18 @@ def create_mcp_server(
         return "\n\n".join(lines)
 
     @mcp.tool()
-    async def forget(id: str) -> str:
-        """Delete a memory by ID.
+    async def forget(id: str, replaced_by: str | None = None) -> str:
+        """Delete a memory by ID, or hide an outdated one that a newer memory replaces.
 
         Args:
             id: The memory ID to delete
+            replaced_by: ID of the saved memory that replaces this one. The old one then stays restorable (optional)
         """
-        result = await handler.handle_forget(id)
+        result = await handler.handle_forget(id, replaced_by)
+        if "error" in result:
+            raise ToolError(result["error"])
+        if result["deleted"] and replaced_by:
+            return f"Replaced: {id} by {replaced_by}"
         if result["deleted"]:
             return f"Forgotten: {id}"
         return f"Memory {id} not found."
@@ -698,7 +735,7 @@ def create_mcp_server(
         )
         if "error" in result:
             raise ToolError(result["error"])
-        return f"Stored {len(result['memory_ids'])} memories from session."
+        return f"Stored {len(result['memory_ids'])} memories from session." + _close_note(result["saved"])
 
     @mcp.tool()
     async def context(ctx: Context, project: str | None = None, limit: int = 20, all_projects: bool = False) -> str:

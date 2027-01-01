@@ -1,6 +1,7 @@
 """Trash and sync bookkeeping storage.
 
-Owns Trash (the seven-day soft delete table), the per-server record of known
+Owns Trash (forgotten memories for seven days, replaced ones for as long as the
+memory that replaced them exists), the per-server record of known
 memory IDs, the sent marks for deletions, and the deletions a server never took.
 CLI, MCP, dashboard, write_flow, and sync all use this store.
 """
@@ -169,7 +170,10 @@ class Tombstone:
     kept_at: datetime | None = None
 
     @property
-    def expires_at(self) -> datetime:
+    def expires_at(self) -> datetime | None:
+        """When the restore window closes. ``None`` for a replaced memory, which has none."""
+        if self.superseded_by is not None:
+            return None
         return (self.kept_at or self.tombstoned_at) + timedelta(days=TTL_DAYS)
 
     @property
@@ -518,6 +522,10 @@ class TombstoneStore:
     ) -> int:
         """Age out records past the restore window. Returns ui tombstones purged.
 
+        A replaced memory has no such window: nobody asked for it to go, so it
+        stays while the memory that replaced it exists, live or in Trash, and
+        leaves once that one is gone for good or its own expiry has passed.
+
         A tombstone is the ONLY thing that carries a deletion to the cloud: push
         sends deletions as tombstones and nothing else. Age alone must not remove
         one that may still need to reach a remote: a laptop offline for a
@@ -573,8 +581,15 @@ class TombstoneStore:
         if pushed_through is None:
             return 0
         current_remote = current_remote.rstrip("/") if current_remote else None
-        expired = """COALESCE(ui_tombstones.kept_at, ui_tombstones.tombstoned_at) < ?
+        replaced = ""
+        if self._conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories'").fetchone():
+            replaced = """AND (ui_tombstones.superseded_by IS NULL
+                OR ui_tombstones.memory_expires_at <= ?
+                OR NOT EXISTS (SELECT 1 FROM memories m WHERE m.id = ui_tombstones.superseded_by)
+                AND ui_tombstones.superseded_by NOT IN (SELECT id FROM ui_tombstones))"""
+        expired = f"""COALESCE(ui_tombstones.kept_at, ui_tombstones.tombstoned_at) < ?
             AND ui_tombstones.tombstoned_at <= ?
+            {replaced}
             AND (? = 0 OR NOT EXISTS (
                 SELECT 1 FROM sync_remote_memories known
                 WHERE known.id = ui_tombstones.id AND (? IS NULL OR known.remote_url = ?)
@@ -590,6 +605,7 @@ class TombstoneStore:
         params = (
             cutoff,
             pushed_through,
+            *([utc_iso(datetime.now(timezone.utc))] if replaced else []),
             require_sent,
             current_remote,
             current_remote,
