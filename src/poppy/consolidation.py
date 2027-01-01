@@ -59,9 +59,9 @@ from poppy.sources import source_from_capture_host
 
 _WRITABLE_TYPES_PROMPT = ", ".join(json.dumps(memory_type) for memory_type in WRITABLE_MEMORY_TYPES)
 
-# Minimum qualifying turns in a SessionEnd backstop window before a consolidation
-# pass is worthwhile. Preserves the pre-watermark gate; the mid-session loop adds
-# its own minimum-content gate.
+# Minimum new turns before a flush that is not the last one is worthwhile. Fewer
+# wait for the next capture. At session end there is no next one, so that flush
+# takes any turn that is left. The mid-session loop has its own minimum-content gate.
 MIN_BACKSTOP_TURNS = 4
 
 # Minimum characters of substantive new content in a mid-session capture window
@@ -757,7 +757,7 @@ def consolidate_stop_event(payload: dict) -> int:
         watermark = get_watermark(poppy_dir, session_id)
         redact = redactor(cfg)
         window = read_window(Path(transcript_path), watermark=watermark, redact=redact)
-        if len(window.messages) < MIN_BACKSTOP_TURNS:
+        if len(window.messages) < (1 if session_end else MIN_BACKSTOP_TURNS):
             return 0
 
         transcript = format_transcript(window.messages)

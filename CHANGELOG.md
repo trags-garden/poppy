@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The last few messages of a session are no longer lost.** Automatic capture skipped up to three messages that were left when a Claude Code or Cursor session, or a Hermes chat it had already read a part of, ended. This can add one request to the extraction model per session.
 - A first sync of more than 120 memories now finishes by itself. Poppy waits when Trags asks it to slow down, instead of stopping until the next saved memory.
 
 ## [0.4.1] - 2026-11-04
