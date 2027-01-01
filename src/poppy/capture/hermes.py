@@ -66,7 +66,10 @@ def prepare(payload: dict) -> dict:
     # Compaction can move a chat to a new session id, so its marker may sit under the old one.
     markers = {state.get(key, {}).get(_MARKER_KEY) for key in (session_id, payload.get("parent_session_id")) if key}
     unread = _unread(turns, markers - {None})
-    if len(unread) < consolidation.MIN_BACKSTOP_TURNS or not any(turn["role"] == "user" for turn in unread):
+    # A chat this short was never worth a request, but what follows a part that was read
+    # is its end, and may not come back.
+    minimum = 1 if len(unread) < len(turns) else consolidation.MIN_BACKSTOP_TURNS
+    if len(unread) < minimum or not any(turn["role"] == "user" for turn in unread):
         return {}
 
     # Redacted apart from the turns above, so that the marker of a turn stays the same

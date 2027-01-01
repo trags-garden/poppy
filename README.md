@@ -246,7 +246,7 @@ What fires when, once automatic capture is enabled globally:
   and stops at a per-session soft cap in Claude Code and Cursor. Codex has no
   soft cap because it has no end-of-session flush.
 - **At session end in Claude Code and Cursor**, a backstop pass flushes whatever
-  the mid-session loop has not captured yet. Codex `Stop` fires after each turn,
+  the mid-session loop has not captured yet, down to a single message. Codex `Stop` fires after each turn,
   so Poppy uses it only as a liveness signal and never as a flush.
 - **Around context compaction**, Claude Code consolidates the compact summary;
   Cursor flushes the live transcript at `preCompact` before compaction begins.
@@ -314,7 +314,8 @@ for Hermes too.
 
 - When a chat ends, or Hermes shortens a long one, the plugin sends the part Poppy has
   not read yet to Hermes' model, in one request without tools. Chats with fewer than
-  four new messages are skipped, and so are scheduled jobs and subagents.
+  four messages are skipped, and so are scheduled jobs and subagents. Once a part of a
+  chat was read, any new message from you is enough for the next request.
 - A chat that starts or ends in the folder of a project you turned off is not sent.
 - To use a cheaper model for this, set `auxiliary.poppy_capture` in Hermes'
   `config.yaml`. If the request fails, Hermes applies its own fallback settings. If
