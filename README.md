@@ -123,7 +123,8 @@ integration today:
 - **MCP server**: Claude Desktop, VS Code, Windsurf, Gemini CLI, GitHub Copilot
   CLI, Pi, Goose. Most also get a short primer file so the agent knows the
   memory tools are there.
-- **Memory provider plugin** that calls the Poppy CLI: Hermes Agent.
+- **Memory provider plugin** that calls the Poppy CLI: Hermes Agent. It can also
+  save memories when a chat ends, see [Hermes Agent](#hermes-agent).
 
 What supported means here: each integration is verified against its client at
 release time, and maintained best-effort between releases. These clients change
@@ -263,6 +264,7 @@ model. Only two receivers are possible:
    | Cursor | `cursor-agent` |
    | Codex | `codex` |
    | Gemini | `gemini` |
+   | Hermes Agent | none: the plugin asks the model Hermes uses, from inside Hermes |
 
 2. **A model you chose yourself**, when that tool is missing or fails.
 
@@ -301,6 +303,26 @@ says so.
 
 The store, your memories, and retrieval stay on your machine; retrieval runs on
 local ONNX models. Poppy sends nothing to Trags unless you turn sync on.
+
+### Hermes Agent
+
+`poppy setup hermes-agent` asks separately whether Poppy may save from Hermes chats,
+because the model Hermes uses can cost money per request. A yes for the other apps
+does not count for Hermes, and a yes for Hermes does not count for them. Pass `--yes`
+when there is no terminal to ask in. `poppy autocapture off --global` turns saving off
+for Hermes too.
+
+- When a chat ends, or Hermes shortens a long one, the plugin sends the part Poppy has
+  not read yet to Hermes' model, in one request without tools. Chats with fewer than
+  four new messages are skipped, and so are scheduled jobs and subagents.
+- A chat that starts or ends in the folder of a project you turned off is not sent.
+- To use a cheaper model for this, set `auxiliary.poppy_capture` in Hermes'
+  `config.yaml`. If the request fails, Hermes applies its own fallback settings. If
+  there is still no answer, the model you chose in Poppy is used, or nothing is saved.
+- Hermes cannot compare new memories with old ones for Poppy. Without a model chosen in
+  Poppy, only clear duplicates are skipped and the rest is added.
+- `poppy setup hermes-agent --project NAME` sets the project for memories from this
+  Hermes profile that name none. It is kept in `$HERMES_HOME/poppy/project`.
 
 ### Before a memory is written
 
@@ -453,7 +475,7 @@ wait, and `poppy doctor` reports missing or outdated embeddings.
 | `poppy setup copilot-cli` | | Install Poppy into GitHub Copilot CLI (MCP via `$COPILOT_HOME/mcp-config.json` + `$COPILOT_HOME/copilot-instructions.md` primer; defaults to `~/.copilot`). |
 | `poppy setup pi` | | Install Poppy into Pi (MCP via pi-mcp-adapter + AGENTS.md primer in `$PI_CODING_AGENT_DIR`; defaults to `~/.pi/agent`). |
 | `poppy setup goose` | | Install Poppy into Goose (MCP extension + .goosehints primer). |
-| `poppy setup hermes-agent` | | Install Poppy as a Hermes Agent memory provider plugin with SOUL.md guidance. |
+| `poppy setup hermes-agent` | `--project`, `--yes` | Install Poppy as a Hermes Agent memory provider plugin with SOUL.md guidance, and ask whether to save memories when a chat ends. |
 | `poppy setup trags` | `--all`, `--leave-out NAME`, `--leave-out-no-project`, `--api-url` | Choose what to sync, connect this machine to Trags, and start the first sync. |
 | `poppy sync choose` | `--all`, `--leave-out NAME`, `--leave-out-no-project` | Ask the setup question again, without connecting again. |
 | `poppy sync projects` | | List projects, how many memories each has, and whether they sync. |

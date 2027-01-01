@@ -58,6 +58,8 @@ external_dependencies:
   - name: poppy
     install: "pipx install poppy-memory"
     check: "poppy --help"
+hooks:
+  - on_session_end
 """
 
 
@@ -102,6 +104,38 @@ hermes config set memory.provider poppy
 | Env Var | Required | Description |
 |---------|----------|-------------|
 | `POPPY_DIR` | No | Override the Poppy data directory (default `~/.poppy`) |
+
+### Default project
+
+Memories from this Hermes profile go under one project when they name none:
+
+```bash
+poppy setup hermes-agent --project my-app
+```
+
+The name is kept in `$HERMES_HOME/poppy/project`. Each profile has its own file;
+delete it to save without a project.
+
+## Saving when a chat ends
+
+When a chat ends, or Hermes shortens a long one, Poppy picks out what is worth
+remembering. It asks the model your Hermes uses, in one request without tools.
+Nothing is sent until you say yes in `poppy setup hermes-agent`. Scheduled jobs
+and subagents are never saved.
+
+To use a cheaper model for this, set it in Hermes' `config.yaml`:
+
+```yaml
+auxiliary:
+  poppy_capture:
+    provider: openrouter
+    model: your-model
+```
+
+If that request fails, Hermes applies its own fallback settings. If there is still
+no answer, Poppy uses the model you chose with `poppy autocapture model`, or saves
+nothing. Turn saving off with `poppy autocapture off --global`, or for one project
+with `poppy autocapture off --project NAME`.
 
 ## Tools
 
@@ -211,13 +245,21 @@ def _remove_legacy_agents_block(agents_path: Path) -> None:
     _remove_managed_primer_block(agents_path)
 
 
-def install_for_hermes(hermes_home: Path | None = None) -> dict[str, Path]:
+def _write_default_project(home: Path, project: str) -> Path:
+    path = home / "poppy" / "project"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(project.strip() + "\n", encoding="utf-8")
+    return path
+
+
+def install_for_hermes(hermes_home: Path | None = None, *, project: str | None = None) -> dict[str, Path]:
     """Install Poppy as a Hermes memory plugin. Returns a {label: path} map.
 
     Writes:
       - ``$HERMES_HOME/plugins/poppy/{plugin.yaml,__init__.py,README.md}``
       - ``$HERMES_HOME/config.yaml`` with ``memory.provider: poppy`` set
       - ``$HERMES_HOME/SOUL.md`` with brief, managed Hermes tool guidance
+      - ``$HERMES_HOME/poppy/project`` with the default project, when one is given
 
     Also removes the obsolete managed Poppy block from ``$HERMES_HOME/AGENTS.md``.
     """
@@ -240,13 +282,16 @@ def install_for_hermes(hermes_home: Path | None = None) -> dict[str, Path]:
     primer_path = _install_soul_block(home / "SOUL.md")
     _remove_legacy_agents_block(home / "AGENTS.md")
 
-    return {
+    paths = {
         "Plugin dir": plugin_dir,
         "plugin.yaml": plugin_yaml,
         "__init__.py": plugin_init,
         "config.yaml": config_path,
         "Memory guidance (SOUL.md)": primer_path,
     }
+    if project and project.strip():
+        paths["Default project"] = _write_default_project(home, project)
+    return paths
 
 
 def is_hermes_provider_configured(hermes_home: Path | None = None) -> bool:

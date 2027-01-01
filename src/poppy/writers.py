@@ -41,6 +41,7 @@ SURFACE_LABELS = {
     "capture": "a capture worker (`poppy hook _capture-worker`)",
     "post-compact": "a post-compact worker (`poppy hook _post-compact-worker`)",
     "session-end": "a session-end worker (`poppy hook _session-end-worker`)",
+    "hermes": "a Hermes capture worker (`poppy hook _hermes-store-worker`)",
 }
 
 
