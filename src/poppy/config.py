@@ -100,6 +100,11 @@ class PoppyConfig:
     # Auto-sync to Trags after every local write. "on" (default) | "off".
     # Only active when trags_api_key is set.
     auto_sync: str = "on"
+    # Which servers this machine may upload to, and the projects left out. None
+    # means never recorded. Kept exactly as read, even when damaged, so a save of
+    # another setting can't turn a damaged list into "upload everything". Only
+    # poppy.sync.choice interprets or changes it.
+    sync_choice: object = None
     # Retained only to preserve old settings when saving unrelated config changes.
     # Runtime always uses the full pipeline, regardless of this value.
     engine: str = "bloom"
@@ -633,6 +638,7 @@ _REGISTRY: tuple[ConfigKey, ...] = (
         parse=_choice_parser("auto-sync", _AUTO_SYNC_VALUES),
         load=_choice_loader("auto_sync", _AUTO_SYNC_VALUES),
     ),
+    _key("sync_choice", default=None),
     _key("engine", default="bloom", load=_load_engine),
     _key(
         "telemetry_enabled",

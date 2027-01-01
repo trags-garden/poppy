@@ -163,6 +163,7 @@ def _do_sync(poppy_dir: Path) -> dict:
     from poppy.runtime import get_engine
     from poppy.sync import TragsClient
     from poppy.sync import sync as do_sync
+    from poppy.sync.choice import SyncChoiceError
     from poppy.sync.client import TragsAuthError, auth_error_message
     from poppy.sync.state import clear_resolved_errors, get_remote, load, record_error
     from poppy.tombstones import TombstoneStore
@@ -187,6 +188,9 @@ def _do_sync(poppy_dir: Path) -> dict:
                 poppy_dir=poppy_dir,
                 dry_run=False,
             )
+    except SyncChoiceError:
+        # Retrying can't repair it. `poppy sync status` says what to run.
+        return {"skipped": "sync_choice_unreadable"}
     except TragsAuthError as exc:
         # Persist the failure so `sync status` shows it, then re-raise so the
         # worker stops instead of retrying a key the server keeps rejecting.
@@ -202,7 +206,7 @@ def _do_sync(poppy_dir: Path) -> dict:
         # observed and whose generation is unchanged; a failure a concurrent CLI
         # sync recorded mid-cycle (newer generation) survives.
         clear_resolved_errors(poppy_dir, cfg.trags_api_url, tuple(gens_at_start), gens_at_start)
-    return {
+    summary = {
         "pull_live": res.pull.applied_live,
         "pull_tombstones": res.pull.applied_tombstones,
         "pull_skipped": res.pull.skipped_stale,
@@ -210,6 +214,9 @@ def _do_sync(poppy_dir: Path) -> dict:
         "push_tombstones": res.push.sent_tombstones,
         "errors": total_errors,
     }
+    if res.push.needs_answer:
+        summary["uploads"] = "waiting for `poppy sync choose`"
+    return summary
 
 
 _DrainStop = Literal["pending_absent", "auth_stop", "quota_stop", "generic_failure_rearmed", "budget_exhausted"]

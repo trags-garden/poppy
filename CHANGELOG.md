@@ -11,6 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A `daily_use` telemetry event, for people who turned telemetry on. It records, at most once a day each, that memories were saved and that memories were given back, including through MCP lookups, automatic capture and hooks. It carries two fixed values and never any content. The README lists it with the other events.
 - If you have never answered the usage events question, Poppy now tells you once at the start of a Claude Code or Codex session that they are off and how to allow or decline them. They stay off unless you turn them on.
+- **Poppy asks before sync uploads anything.** `poppy setup trags` shows your projects and asks which to leave out, before it connects. Without a terminal, pass `--all` or `--leave-out NAME`. Nothing is uploaded until the question is answered, also with a key set by hand or through `POPPY_TRAGS_API_KEY`: run `poppy sync choose`. Machines that already sync keep syncing everything. Going back to an older Poppy loses the list, and that version then uploads every project.
+- `poppy sync projects`, `poppy sync leave-out` and `poppy sync include` show and change what syncs. A left-out project stays on this machine in both directions, except that forgetting a memory Trags already has still deletes it there, without sending its text.
+
+### Changed
+
+- `poppy setup trags` starts the first sync itself.
+
+### Fixed
+
+- A first sync of more than 120 memories now finishes by itself. Poppy waits when Trags asks it to slow down, instead of stopping until the next saved memory.
 
 ## [0.4.1] - 2026-11-04
 

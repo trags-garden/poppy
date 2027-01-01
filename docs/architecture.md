@@ -21,7 +21,7 @@ details, which this page does not repeat.
 | [`tombstones.py`](../src/poppy/tombstones.py) | The Trash store (seven-day soft delete) and sync bookkeeping: which server knows which memory, and which deletions were sent. `ui/tombstones.py` is an alias kept for old imports. |
 | [`capture/`](../src/poppy/capture/) | Building blocks of automatic capture: consent policy, transcript readers, window and watermark, turn cadence, the per-session lock, the reconciler (dedupe against the store before writing), the orchestrator, journal, backend health, secret redaction, and the session banner. |
 | [`consolidation.py`](../src/poppy/consolidation.py) | The capture entry points (`consolidate_capture_event`, `consolidate_compact_event`, `consolidate_stop_event`) and the LLM backends behind `call_llm`: the host coding-agent CLI first, then an OpenAI-compatible endpoint. |
-| [`sync/`](../src/poppy/sync/) | Sync to Trags. `__init__.py` holds `sync`, `pull` and `push`; `client.py` is the HTTP client; `serializer.py` the wire format; `state.py` the sync state file; `auto.py` the trigger and background worker. |
+| [`sync/`](../src/poppy/sync/) | Sync to Trags. `__init__.py` holds `sync`, `pull` and `push`; `client.py` is the HTTP client; `serializer.py` the wire format; `state.py` the sync state file; `choice.py` what may be uploaded (the answer to the setup question, kept in `config.json`); `auto.py` the trigger and background worker. |
 | [`mcp_server/`](../src/poppy/mcp_server/) | `server.py` defines the MCP tools; `daemon.py` the shared HTTP daemon, which also serves model inference; `auth.py` its token; `forwarder.py` bridges a stdio client to the daemon; `lifecycle.py` installs, starts and stops it with launchd or systemd; `assembly.py` formats recall context. |
 | [`ui/`](../src/poppy/ui/) | The local web dashboard (`server.py` plus `static/`). |
 | [`setup/`](../src/poppy/setup/) | Writing Poppy into other tools' config. `claude_code.py` serves most clients despite its name; `goose.py`; `hermes.py` installs the plugin file `hermes_plugin.py.txt`; `trags.py` is Trags onboarding. The Claude Code plugin in [`plugins/poppy/`](../plugins/poppy/) ships the same MCP server, hooks and primer as static files, and `claude_code.py:is_claude_code_plugin_installed` lets setup and doctor detect it. |
@@ -85,7 +85,7 @@ end-of-session and post-compaction backstops follow the same shape through
 `cli/main.py:sync_auto_worker` → `sync/auto.py:run_worker` (takes `sync.lock`)
 → `sync/auto.py:_drain_pending` → `sync/auto.py:_do_sync` →
 `sync/__init__.py:sync` → `pull` (each row applied by `_apply_pulled_row` under
-the write gate) then `push` → `sync/client.py:TragsClient`. Wire conversion is
+the write gate) then `push` (which asks `sync/choice.py` before each upload) → `sync/client.py:TragsClient`. Wire conversion is
 `sync/serializer.py:memory_to_wire`, `tombstone_to_wire` and `wire_to_memory`;
 deletions come from `tombstones.py:TombstoneStore`; watermarks and errors are
 saved with `sync/state.py:mutate_remote`. The manual `poppy sync run`

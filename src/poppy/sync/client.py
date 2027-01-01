@@ -68,6 +68,14 @@ class TragsQuotaError(TragsError):
     """
 
 
+class TragsRateLimitError(TragsError):
+    """429 from Trags: too many writes this minute. ``retry_after`` is in seconds."""
+
+    def __init__(self, message: str, *, retry_after: float) -> None:
+        super().__init__(message, status_code=429)
+        self.retry_after = retry_after
+
+
 class TragsConflictError(TragsError):
     """409 from Trags — client `updated_at` older than server's copy."""
 
@@ -342,7 +350,19 @@ class TragsClient:
             message = _quota_message(resp)
             if message is not None:
                 raise TragsQuotaError(message, status_code=resp.status_code)
-        raise TragsError(f"{resp.status_code} {resp.text[:500]}", status_code=resp.status_code)
+        message = f"{resp.status_code} {resp.text[:500]}"
+        if resp.status_code == 429:
+            raise TragsRateLimitError(message, retry_after=_retry_after(resp))
+        raise TragsError(message, status_code=resp.status_code)
+
+
+def _retry_after(resp: httpx.Response) -> float:
+    """Seconds to wait, within 1 to 60: the server counts writes per minute."""
+    try:
+        seconds = float(resp.headers.get("Retry-After", ""))
+    except ValueError:
+        return 60.0
+    return min(max(seconds, 1.0), 60.0) if seconds == seconds else 60.0
 
 
 def _is_memory_row(body: object) -> bool:
