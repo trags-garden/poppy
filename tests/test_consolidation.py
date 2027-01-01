@@ -66,6 +66,10 @@ def mock_endpoint(monkeypatch, respond):
     return seen
 
 
+def _raise_read_timeout(request):
+    raise httpx.ReadTimeout("slow", request=request)
+
+
 class DripStream(httpx.SyncByteStream):
     """A body that arrives in chunks, each well inside the per-read timeout."""
 
@@ -105,6 +109,61 @@ def test_openai_compat_uses_httpx_without_sdk(monkeypatch, remote_backend, base_
     # Reaching the endpoint is capped short so a stalled connect cannot spend
     # the budget before a byte is read.
     assert timeout["connect"] == 5 and timeout["pool"] == 5
+
+
+@pytest.mark.parametrize(
+    ("model", "reasoning"),
+    [
+        ("gpt-5", True),
+        ("gpt-5-mini", True),
+        ("gpt-5.4", True),
+        ("openai/gpt-5-mini", True),
+        ("gpt-6.3-astra", True),
+        ("o3", True),
+        ("o4-mini", True),
+        ("gpt-4.1-mini", False),
+        ("gpt-4o", False),
+        ("gpt-oss:20b", False),
+        ("gpt-50-local", False),
+        ("olmo3", False),
+        ("kimi-k2.6", False),
+    ],
+)
+def test_openai_compat_sends_only_the_fields_the_model_accepts(monkeypatch, model, reasoning):
+    """GPT-5 models refuse max_tokens and temperature with HTTP 400."""
+    bodies = []
+
+    def respond(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "[]"}}]})
+
+    mock_endpoint(monkeypatch, respond)
+    call_openai_compat("extract", model=model, base_url="https://llm.test/v1", api_key="test-key", max_tokens=42)
+    limits = {"max_completion_tokens": 8042} if reasoning else {"temperature": 0.2, "max_tokens": 42}
+    assert bodies == [{"model": model, "messages": [{"role": "user", "content": "extract"}], **limits}]
+
+
+@pytest.mark.parametrize(
+    ("respond", "failures"),
+    [
+        (lambda request: httpx.Response(400), 1),
+        (lambda request: httpx.Response(200, json={"choices": [{"message": {"content": "[]"}}]}), 0),
+        (_raise_read_timeout, 0),
+    ],
+    ids=["refused", "no conflict", "timeout"],
+)
+def test_a_refused_verdict_is_counted_and_an_empty_one_is_not(monkeypatch, tmp_path, remote_backend, respond, failures):
+    """All three return [], so only the health record tells a refusal from "no conflict"."""
+    monkeypatch.setenv("POPPY_DIR", str(tmp_path))
+    answers = [respond, lambda request: httpx.Response(200, json={"choices": [{"message": {"content": "[]"}}]})]
+    mock_endpoint(monkeypatch, lambda request: answers.pop(0)(request))
+    assert call_llm("verdict", transcript_path=None, cfg=remote_backend, record_health=False) == []
+    recorded = health.load(tmp_path).clis.get("openai-compat")
+    assert (recorded.consecutive_failures if recorded else 0) == failures
+
+    # Once the endpoint accepts the request again, the refusal is no longer true.
+    assert call_llm("verdict", transcript_path=None, cfg=remote_backend, record_health=False) == []
+    assert "openai-compat" not in health.load(tmp_path).clis
 
 
 def test_openai_compat_falls_back_to_the_openai_base_url_env(monkeypatch):
@@ -482,7 +541,7 @@ def test_parse_json_array_drops_items_whose_fields_are_not_text():
 @pytest.mark.parametrize("record_health", [True, False])
 @pytest.mark.parametrize("items", [[], [{"type": "fact", "content": "Use pytest."}]])
 def test_openai_compat_success_health_and_timeout(monkeypatch, remote_backend, record_health, items):
-    health.record_failure("openai-compat", "HTTP 401: authentication failed")
+    health.record_failure("openai-compat", "HTTP 500: server error")
     before = health.load()
 
     def respond(request):
@@ -540,7 +599,7 @@ def test_openai_compat_failure_is_specific(monkeypatch, capsys, remote_backend, 
     assert "private endpoint and credentials" not in stderr
     assert "returned no text" not in stderr
     assert "test-key" not in stderr
-    if record_health:
+    if record_health or failure in (401, 403):  # a refusal counts for every caller
         recorded = health.load().clis["openai-compat"].last_error
         assert recorded == detail
         assert "test-key" not in recorded
