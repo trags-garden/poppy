@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from datetime import datetime
 
+from poppy.project import stored_project_names
+
 # Canonical memory types in use across the codebase: the CLI's four writable
 # types (fact/decision/preference/lesson), the LLM-consolidation "summary", and
 # the UI/session "context" pin. `normalize_memory_type` coerces anything else to
@@ -55,22 +57,39 @@ class Filters:
     include_expired: bool = False
     # Only memories saved without a project. ``project=None`` means "any project".
     without_project: bool = False
-    # Memories in any of these projects, and those saved without a project.
-    current_projects: tuple[str, ...] = ()
+    # The project being worked in: its memories, and those saved without a project.
+    current_project: str | None = None
 
-    def project_sql(self, column: str = "project") -> tuple[list[str], list[str]]:
-        """SQL conditions and their values for which projects to include."""
+    def project_sql(self, table: str = "memories") -> tuple[list[str], list[str]]:
+        """SQL conditions and their values for which projects to include.
+
+        A project that carries its git address leaves out memories known to come
+        from another repository whose folder has the same name.
+        """
         clauses: list[str] = []
         params: list[str] = []
+        column = f"{table}.project"
         if self.project:
             clauses.append(f"{column} = ?")
             params.append(self.project)
         if self.without_project:
             clauses.append(f"({column} IS NULL OR {column} = '')")
-        if self.current_projects:
-            marks = ", ".join("?" for _ in self.current_projects)
+        if self.current_project:
+            names = stored_project_names(self.current_project)
+            marks = ", ".join("?" for _ in names)
             clauses.append(f"({column} IS NULL OR {column} = '' OR {column} IN ({marks}))")
-            params.extend(self.current_projects)
+            params.extend(names)
+        named = self.project or self.current_project
+        if origin := getattr(named, "origin", None):
+            # Addresses this folder had before count as well: a repository that
+            # moves to another owner keeps its memories.
+            clauses.append(
+                f"""NOT EXISTS (
+                    SELECT 1 FROM memory_origins o
+                    WHERE o.id = {table}.id AND o.project = {column} AND o.origin <> ?
+                    AND o.origin NOT IN (SELECT origin FROM memory_origins WHERE folder = ?))"""
+            )
+            params.extend((origin, named.folder))
         return clauses, params
 
 

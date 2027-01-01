@@ -17,6 +17,7 @@ from pathlib import Path
 
 from poppy.db import apply_row_factory, write_txn
 from poppy.db import connect as connect_db
+from poppy.engine._origins import has_origins
 from poppy.engine._timestamps import repush_stamp, utc_iso
 from poppy.models import Memory, Source
 
@@ -585,7 +586,14 @@ class TombstoneStore:
                 AND {expired}""",
                 params,
             )
-            return self._conn.execute(f"DELETE FROM ui_tombstones WHERE {expired}", params).rowcount
+            purged = self._conn.execute(f"DELETE FROM ui_tombstones WHERE {expired}", params).rowcount
+            # Kept while the memory was in Trash, so that a restore brings it back.
+            if purged and has_origins(self._conn):
+                self._conn.execute(
+                    """DELETE FROM memory_origins WHERE id NOT IN (SELECT id FROM memories)
+                    AND id NOT IN (SELECT id FROM ui_tombstones)"""
+                )
+            return purged
 
     @staticmethod
     def _row_to_tombstone(row: sqlite3.Row) -> Tombstone:

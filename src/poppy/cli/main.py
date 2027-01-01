@@ -247,6 +247,7 @@ def remember(
 ):
     """Store a memory."""
     from poppy.lifecycle import resolve_expiry
+    from poppy.project import in_current_project, project_from_cwd
     from poppy.write_flow import remember as _remember
 
     # Validate the expiry flags before constructing the engine so a bad --ttl
@@ -262,7 +263,7 @@ def remember(
             _get_poppy_dir(),
             content=content,
             memory_type=memory_type,
-            project=project,
+            project=in_current_project(project, project_from_cwd(os.getcwd())) if project else None,
             ttl=ttl,
             expires_at=expires_at,
             supersedes=supersedes,
@@ -335,6 +336,10 @@ def recall(
     include_expired: bool,
 ):
     """Search memories, ranked by relevance to QUERY."""
+    from poppy.project import in_current_project, project_from_cwd
+
+    if project:
+        project = in_current_project(project, project_from_cwd(os.getcwd()))
     since_dt = _parse_since_option(since)
     engine = _get_engine()
     filters_active = any(v is not None for v in (project, memory_type, since_dt))
@@ -1348,14 +1353,13 @@ def _positive_float_env(name: str, default: float) -> float:
 def _run_in_process_stdio(poppy_dir: Path, source: str) -> None:
     from poppy import writers
     from poppy.mcp_server.server import create_mcp_server
-    from poppy.project import project_from_cwd, stored_project_names
+    from poppy.project import project_from_cwd
 
     # Correctness is the DB gate the engine's connection holds (a migration cannot
     # run while it is open). Registration supplies a friendly name if that gate
     # blocks a migration; it does not refuse migrations itself.
     with writers.registered(poppy_dir, "serve"):
-        current_projects = tuple(stored_project_names(project_from_cwd(os.getcwd())))
-        mcp = create_mcp_server(poppy_dir=poppy_dir, source=source, current_projects=current_projects)
+        mcp = create_mcp_server(poppy_dir=poppy_dir, source=source, current_project=project_from_cwd(os.getcwd()))
         # MCP stdio requires a clean JSON-RPC stream on stdout. Log to stderr.
         click.echo(f"Starting Poppy MCP server (storage: {poppy_dir})", err=True)
         mcp.run(transport="stdio")

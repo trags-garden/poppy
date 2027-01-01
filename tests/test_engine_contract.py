@@ -7,6 +7,7 @@ from test_engine_bloom import _FakeBiEncoder, _FakeCrossEncoder
 from poppy.engine.bloom import BloomEngine
 from poppy.engine.seed import SeedEngine
 from poppy.models import Filters, Memory, Source
+from poppy.project import ProjectName
 
 
 def _memory(memory_id: str, content: str) -> Memory:
@@ -86,7 +87,7 @@ def test_without_project_filter_leaves_out_every_project(tmp_path, engine_kind):
 
 
 @pytest.mark.parametrize("engine_kind", ["seed", "bloom"])
-def test_current_projects_filter_keeps_other_projects_out(tmp_path, engine_kind):
+def test_current_project_filter_keeps_other_projects_out(tmp_path, engine_kind):
     db_path = tmp_path / "memories.db"
     engine = (
         SeedEngine(db_path=db_path)
@@ -96,7 +97,9 @@ def test_current_projects_filter_keeps_other_projects_out(tmp_path, engine_kind)
     engine.ingest(_memory("everywhere", "python"))
     for project in ("client-a", "client-b", "old-worktree"):
         engine.ingest(replace(_memory(project, "python"), project=project))
-    filters = Filters(current_projects=("client-b", "old-worktree"))
+    current = ProjectName("client-b")
+    current.worktree_folder = "old-worktree"
+    filters = Filters(current_project=current)
 
     expected = {"everywhere", "client-b", "old-worktree"}
     assert {r.memory.id for r in engine.retrieve("python", filters=filters)} == expected

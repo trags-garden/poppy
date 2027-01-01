@@ -19,6 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from poppy.db import apply_row_factory, open_with_upgrades, write_txn
+from poppy.engine._origins import ORIGINS_SCHEMA, has_origins, record_origin
 from poppy.engine._timestamps import (
     TIMESTAMP_MIGRATION,
     InvalidTimestampError,
@@ -182,7 +183,7 @@ def _hybrid_store_is_current(conn: sqlite3.Connection) -> bool:
     embedding_cols = {row[1] for row in conn.execute("PRAGMA table_info(memory_embeddings)")}
     if embedding_cols and "model_id" not in embedding_cols:
         return False
-    return migration_applied(conn, TIMESTAMP_MIGRATION)
+    return has_origins(conn) and migration_applied(conn, TIMESTAMP_MIGRATION)
 
 
 class HybridEngine(RetrievalEngine):
@@ -230,6 +231,7 @@ class HybridEngine(RetrievalEngine):
 
         apply_row_factory(conn)
         conn.executescript(SCHEMA)
+        conn.execute(ORIGINS_SCHEMA)
         # Order matters: expires_at and enriched_content are column-level schema
         # upgrades that must complete before any read path runs. The
         # enriched_content migration also rewires the FTS triggers to point at
@@ -304,17 +306,12 @@ class HybridEngine(RetrievalEngine):
         )
 
     def _passes_filters(self, mem: Memory, filters: Filters | None) -> bool:
+        """Everything but the project, which the queries check themselves."""
         include_expired = bool(filters and filters.include_expired)
         if not include_expired and mem.expires_at is not None and mem.expires_at <= datetime.now(timezone.utc):
             return False
         if not filters:
             return True
-        if filters.project and mem.project != filters.project:
-            return False
-        if filters.without_project and mem.project:
-            return False
-        if filters.current_projects and mem.project and mem.project not in filters.current_projects:
-            return False
         if filters.memory_type and mem.memory_type != filters.memory_type:
             return False
         if filters.since and mem.created_at < filters.since:
@@ -406,7 +403,9 @@ class HybridEngine(RetrievalEngine):
             if before_delete is not None:
                 before_delete(self._conn)
             self.delete(old_id)
-            return self._ingest_prepared(memory, enriched, embedding)
+            self._ingest_prepared(memory, enriched, embedding)
+            record_origin(self._conn, memory, replaces=old_id)
+            return memory.id
 
     def ingest(self, memory: Memory, *, use_incoming_created_at: bool = False) -> str:
         """Store one memory with its full-content index and embedding."""
@@ -444,6 +443,7 @@ class HybridEngine(RetrievalEngine):
                 memory.expires_at,
                 embedding=embedding,
             )
+            record_origin(self._conn, memory)
         return memory.id
 
     # --- retrieval ---------------------------------------------------------
@@ -475,10 +475,10 @@ class HybridEngine(RetrievalEngine):
     ) -> list[ScoredMemory]:
         fts_ranks: dict[str, int] = {}
         fts_query = _tokenize_for_fts(query)
+        # In the queries, not in _passes_filters: in a large store, other
+        # projects' matches could otherwise use up the whole LIMIT.
+        clauses, params = filters.project_sql("m") if filters else ([], [])
         if fts_query:
-            # In the query, not only in _passes_filters: in a large store, other
-            # projects' matches could otherwise use up the whole LIMIT.
-            clauses, params = filters.project_sql("m.project") if filters else ([], [])
             try:
                 fts_rows = self._conn.execute(
                     f"""SELECT m.*, rank FROM memory_fts fts
@@ -506,8 +506,9 @@ class HybridEngine(RetrievalEngine):
         # engine's model are excluded from RRF here and only contribute via
         # FTS5 above until re-embedded.
         rows = self._conn.execute(
-            "SELECT m.*, e.embedding FROM memories m JOIN memory_embeddings e ON m.id = e.id WHERE e.model_id = ?",
-            (self.model_id,),
+            "SELECT m.*, e.embedding FROM memories m JOIN memory_embeddings e ON m.id = e.id WHERE "
+            + " AND ".join(["e.model_id = ?", *clauses]),
+            (self.model_id, *params),
         ).fetchall()
 
         emb_scored: list[tuple[str, float, sqlite3.Row]] = []
