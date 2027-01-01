@@ -801,6 +801,7 @@ def test_a_rewrite_that_changed_nothing_does_not_force_a_repush(tmp_path: Path) 
     engine = SeedEngine(db_path=db)
     store = TombstoneStore(db)
     assert store.repush_stamp() is None
+    store.note_remote_memories({"A", "B"}, "https://trags.test")
 
     client = _RecordingClient()
     result = push(engine=engine, tombstones=store, client=client, state=load(tmp_path), poppy_dir=tmp_path)
@@ -1103,6 +1104,7 @@ def test_merging_duplicate_keys_keeps_repush_done_when_both_carry_it(tmp_path: P
         },
     )
     assert load(tmp_path).remotes["https://trags.test"].repush_done_for == stamp
+    store.note_remote_memories({"A", "B"}, "https://trags.test")
 
     client = _RecordingClient()
     result = push(engine=engine, tombstones=store, client=client, state=load(tmp_path), poppy_dir=tmp_path)

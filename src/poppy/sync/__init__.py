@@ -400,18 +400,23 @@ def push(
     # timestamp is never skipped by the ``iso <= watermark`` candidate filter.
     first_fail_iso: str | None = None
 
-    # Collect LIVE candidates strictly above the watermark. ``iso <= watermark`` is
-    # correct precisely BECAUSE ``first_fail_iso`` freezes the watermark below any
-    # failed timestamp: no row at exactly ``last_pushed_at`` is ever left unsent,
-    # so there is nothing to recover by re-sending the boundary. A ``<`` filter
+    # Collect LIVE candidates strictly above the watermark, plus rows under it that
+    # this remote never got. ``iso <= watermark`` is safe for the rows it has BECAUSE
+    # ``first_fail_iso`` freezes the watermark below any failed timestamp. A ``<`` filter
     # would instead re-upsert every boundary row on every push forever (one paid
     # write per local write) and could RESURRECT a cross-device deletion (re-send
     # a stale row the server upserts back to deleted_at=null).
     candidates: list[tuple[str, str, object]] = []
-    # Rows sent only because their project is included again. They are older than
-    # the watermark, so they neither move nor freeze it.
+    # Rows at or under the watermark that still have to go: their project is
+    # included again, or this remote never got them. They neither move nor freeze it.
     catching_up: set[str] = set()
     catch_up_done = True
+
+    # Evidence belongs to the ID and remote, not a forget-time snapshot or a
+    # watermark. A later pull of this ID can heal an unacknowledged live upload.
+    known_ids = tombstones.known_ids(client.base_url)
+    if dry_run and known_ids_preview:
+        known_ids.update(known_ids_preview)
 
     # Canonical UTC spelling keeps the live filter and candidate ordering
     # independent of the offset an importer supplied.
@@ -423,7 +428,10 @@ def push(
             continue
         iso = utc_iso(memory.updated_at)
         if watermark and iso <= watermark:
-            if "*" not in owed and sync_choice.project_key(memory.project) not in owed:
+            # A memory can be saved after a later one was sent: capture gives a batch
+            # one time and then saves it one by one. So the watermark alone never
+            # proves that this remote has a row.
+            if memory.id in known_ids and "*" not in owed and sync_choice.project_key(memory.project) not in owed:
                 skipped += 1
                 continue
             catching_up.add(memory.id)
@@ -450,12 +458,6 @@ def push(
     # text, used to go up on the first push after `poppy setup trags`: memories
     # that had only ever lived on this machine reached the cloud for the first
     # time BECAUSE the user deleted them.
-    #
-    # Evidence belongs to the ID and remote, not a forget-time snapshot or a
-    # watermark. A later pull of this ID can heal an unacknowledged live upload.
-    known_ids = tombstones.known_ids(client.base_url)
-    if dry_run and known_ids_preview:
-        known_ids.update(known_ids_preview)
     remote_url = client.base_url.rstrip("/")
     local_tombstones = {ts.memory.id: ts for ts in tombstones.list_all()}
     if dry_run and tombstone_preview:
