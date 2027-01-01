@@ -246,7 +246,7 @@ What fires when, once automatic capture is enabled globally:
   and stops at a per-session soft cap in Claude Code and Cursor. Codex has no
   soft cap because it has no end-of-session flush.
 - **At session end in Claude Code and Cursor**, a backstop pass flushes whatever
-  the mid-session loop has not captured yet. Codex `Stop` fires after each turn,
+  the mid-session loop has not captured yet, down to a single message. Codex `Stop` fires after each turn,
   so Poppy uses it only as a liveness signal and never as a flush.
 - **Around context compaction**, Claude Code consolidates the compact summary;
   Cursor flushes the live transcript at `preCompact` before compaction begins.
@@ -314,7 +314,8 @@ for Hermes too.
 
 - When a chat ends, or Hermes shortens a long one, the plugin sends the part Poppy has
   not read yet to Hermes' model, in one request without tools. Chats with fewer than
-  four new messages are skipped, and so are scheduled jobs and subagents.
+  four messages are skipped, and so are scheduled jobs and subagents. Once a part of a
+  chat was read, any new message from you is enough for the next request.
 - A chat that starts or ends in the folder of a project you turned off is not sent.
 - To use a cheaper model for this, set `auxiliary.poppy_capture` in Hermes'
   `config.yaml`. If the request fails, Hermes applies its own fallback settings. If
@@ -356,12 +357,13 @@ reminder that capture is off for the project.
 
 ### Secret redaction
 
-An extraction model can copy a credential out of your transcript into a
-memory ("the staging DB is `postgres://admin:hunter2@db`"). Before a
-captured candidate becomes a memory, Poppy masks secret-shaped tokens in
-place with `[REDACTED]`. This runs at the earliest seam shared by all
-three capture paths (mid-session, session end, post-compact), so the raw
-value never reaches the store, the capture journal, or Trags sync.
+Automatic capture masks secret-shaped tokens in place with `[REDACTED]`. It
+does so at two points, in every capture path (mid-session, session end,
+compaction, and the end of a Hermes chat):
+
+1. **In the chat text, before it is sent to the model that reads it.**
+2. **In each memory that model returns, before it is saved.** The raw value
+   never reaches the store, the capture journal, or Trags sync.
 
 Masked today: private-key blocks (`-----BEGIN ... PRIVATE KEY-----`),
 passwords in connection-string URLs, `Bearer` tokens, AWS access key ids
@@ -383,7 +385,7 @@ poppy redaction remove "company-specific-secret"
 poppy redaction remove --env INTERNAL_API_TOKEN
 ```
 
-Literal entries are case-sensitive and match anywhere in captured content.
+Literal entries are case-sensitive and match anywhere in the chat text and in captured memories.
 Environment-variable entries look up the variable's current value when Poppy
 redacts a capture; `poppy redaction list` shows only the variable name, never
 its value. Configured literals are secrets themselves, so `list` hides their

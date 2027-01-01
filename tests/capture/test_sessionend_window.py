@@ -18,7 +18,7 @@ import pytest
 
 from poppy.capture import lock
 from poppy.capture.watermark import get_watermark, set_watermark
-from poppy.consolidation import consolidate_stop_event
+from poppy.consolidation import consolidate_capture_event, consolidate_stop_event
 from poppy.engine.seed import SeedEngine
 
 
@@ -197,16 +197,46 @@ def test_backstop_lock_wait_is_bounded(
     assert get_watermark(tmp_path, "s1") == 0
 
 
-def test_tail_below_min_turns_is_skipped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled_env: SeedEngine
+@pytest.mark.parametrize("hook_name", ["SessionEnd", "sessionEnd"])
+def test_last_turns_after_a_periodic_capture_are_stored_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled_env: SeedEngine, hook_name: str
 ) -> None:
-    monkeypatch.setattr("poppy.consolidation.call_llm", lambda *a, **k: [{"type": "fact", "content": "x durable"}])
+    facts = ["The cache lives in Redis.", "Releases go out on Tuesdays."]
+    prompts = []
+
+    def extract(prompt, **kwargs):
+        prompts.append(prompt)
+        return [{"type": "fact", "content": facts[len(prompts) - 1]}]
+
+    monkeypatch.setattr("poppy.consolidation.call_llm", extract)
+    payload = {"session_id": "s1", "transcript_path": str(_transcript(tmp_path, 4)), "cwd": str(tmp_path / "proj")}
+    assert consolidate_capture_event(payload) == 1
+    assert get_watermark(tmp_path, "s1") == 4
+
+    _transcript(tmp_path, 6)
+    end = {**payload, "hook_event_name": hook_name}
+    assert consolidate_stop_event(end) == 1
+    assert consolidate_stop_event(end) == 0
+
+    assert len(prompts) == 2
+    assert "turn 4 " in prompts[1] and "turn 5 " in prompts[1]
+    assert "turn 3 " not in prompts[1]
+    assert sorted(m.content for m in enabled_env.list_all(limit=10)) == sorted(facts)
+    assert get_watermark(tmp_path, "s1") == 6
+
+
+@pytest.mark.parametrize("consolidate", [consolidate_stop_event, consolidate_capture_event])
+def test_a_short_window_waits_while_the_session_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled_env: SeedEngine, consolidate
+) -> None:
+    monkeypatch.setattr("poppy.consolidation.call_llm", lambda *a, **k: pytest.fail("sent a short window"))
     p = _transcript(tmp_path, 6)
-    set_watermark(tmp_path, "s1", 4)  # only 2 tail turns remain (< MIN_BACKSTOP_TURNS)
+    set_watermark(tmp_path, "s1", 4)
 
-    n = consolidate_stop_event({"session_id": "s1", "transcript_path": str(p), "cwd": str(tmp_path / "proj")})
+    payload = {"session_id": "s1", "transcript_path": str(p), "cwd": str(tmp_path), "hook_event_name": "preCompact"}
 
-    assert n == 0
+    assert consolidate(payload) == 0
+    assert get_watermark(tmp_path, "s1") == 4
 
 
 def test_session_start_resets_watermark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
