@@ -104,16 +104,23 @@ def _address(url: str) -> str:
 
     The host is left out: an SSH alias for a second account (`github-work:`)
     replaces it, and two clones of one repository must not count as two projects.
-    Leaving it out also means a token in the URL is never stored.
+    Leaving it out also means a token in the URL is never stored. A token can also
+    sit in the query, or in a URL inside the URL when a proxy is used.
+
+    A remote that is a folder on this computer keeps a leading slash. It means
+    nothing on another computer, so sync leaves it out.
     """
+    local = False
     if "://" in url:
-        scheme, _, rest = url.partition("://")
-        path = rest if scheme.lower() == "file" else rest.partition("/")[2]
-    elif re.match(r"[^/]+:", url):
+        scheme, _, rest = url.rpartition("://")
+        local = scheme.lower() == "file"
+        path = rest if local else re.split(r"[?#]", rest)[0].partition("/")[2]
+    elif re.match(r"[^/\\]{2,}:", url):
         path = url.partition(":")[2]
     else:
-        path = url
-    return path.strip("/").removesuffix(".git").lower()
+        local, path = True, url
+    path = path.strip("/").removesuffix(".git").lower()
+    return f"/{path}" if local and path else path
 
 
 def _git_origin(root: Path) -> str | None:

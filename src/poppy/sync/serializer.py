@@ -5,9 +5,10 @@ implemented server-side, in a separate private repository, not this one):
   id, content, memory_type, project,
   source_type, source_session_id, source_timestamp,
   confidence, related_to, expires_at, superseded_by,
-  created_at, updated_at, deleted_at, restored_at
+  created_at, updated_at, deleted_at, restored_at, project_origin
 
-`restored_at` is added by push, because it is not part of the memory itself.
+`restored_at` and `project_origin` are added by push, because they are not part
+of the memory itself.
 
 Mapping rules:
   Live Memory             → deleted_at=null, superseded_by=null
@@ -23,6 +24,7 @@ from datetime import datetime
 
 from poppy.engine._timestamps import utc_iso
 from poppy.models import Memory, Source
+from poppy.project import ProjectName
 from poppy.tombstones import Tombstone
 
 
@@ -101,6 +103,16 @@ def deletion_time(row: dict) -> datetime | None:
     return _parse_iso(row.get("deleted_at")) or _parse_iso(row.get("updated_at"))
 
 
+def _project(row: dict) -> str | None:
+    """The project, with the git address it was saved under when the server knows it."""
+    name, origin = row.get("project"), row.get("project_origin")
+    if not name or not origin:
+        return name
+    project = ProjectName(name)
+    project.origin = origin
+    return project
+
+
 def wire_to_memory(row: dict) -> Memory:
     """Always returns a Memory — caller checks row['deleted_at'] to decide
     whether to ingest live or write a tombstone."""
@@ -118,7 +130,7 @@ def wire_to_memory(row: dict) -> Memory:
             session_id=row.get("source_session_id"),
             timestamp=timestamp or created,
         ),
-        project=row.get("project"),
+        project=_project(row),
         related_to=list(row.get("related_to") or []),
         created_at=created,
         updated_at=updated,

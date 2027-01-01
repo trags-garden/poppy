@@ -17,7 +17,7 @@ from pathlib import Path
 
 from poppy.db import apply_row_factory, write_txn
 from poppy.db import connect as connect_db
-from poppy.engine._origins import has_origins
+from poppy.engine._origins import has_origins, record_origin
 from poppy.engine._timestamps import repush_stamp, utc_iso
 from poppy.models import Memory, Source
 
@@ -340,6 +340,10 @@ class TombstoneStore:
                     utc_iso(kept_at),
                 ),
             )
+            # A pulled deletion can be the first this computer hears of a memory,
+            # and restoring it must not show it in another project's folder.
+            if has_origins(conn):
+                record_origin(conn, memory)
         return Tombstone(
             memory=memory,
             tombstoned_at=now,
@@ -363,6 +367,21 @@ class TombstoneStore:
         with self._lock:
             row = self._conn.execute("SELECT restored_at FROM sync_restores WHERE id = ?", (memory_id,)).fetchone()
         return datetime.fromisoformat(row["restored_at"]) if row else None
+
+    def project_origin(self, memory: Memory) -> str | None:
+        """The git address to sync with this memory, or ``None`` when there is none.
+
+        An address that is a folder on this computer stays here, and so does one
+        from before the memory moved to another project.
+        """
+        with self._lock:
+            if not has_origins(self._conn):
+                return None
+            row = self._conn.execute(
+                "SELECT origin FROM memory_origins WHERE id = ? AND project = ? AND origin NOT LIKE '/%'",
+                (memory.id, memory.project),
+            ).fetchone()
+        return row["origin"] if row else None
 
     def note_removal(self, memory_id: str, remote_url: str) -> None:
         """Record that this memory leaves the remote but stays here."""
