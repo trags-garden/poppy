@@ -22,6 +22,7 @@ The full consent and default-on precedence lives in ``poppy.capture.policy``;
 import hashlib
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -293,8 +294,31 @@ CONNECT_TIMEOUT_S = 5.0
 MIN_ECHOED_KEY_LEN = 12
 
 
+# OpenAI's reasoning models (GPT-5 and later, and the o-series), with or without
+# a provider prefix such as "openai/". They answer HTTP 400 to ``max_tokens`` and
+# to any temperature but the default.
+_OPENAI_REASONING_MODEL = re.compile(r"(?:^|/)(?:gpt-[5-9](?=$|[.:-])|o[1-9](?=$|[:-]))", re.IGNORECASE)
+
+# Those models spend their hidden reasoning from the same token budget as the
+# answer, and return empty text when it runs out, so they get this much on top.
+REASONING_HEADROOM_TOKENS = 8000
+
+
+def _sampling_params(model: str, max_tokens: int) -> dict[str, float | int]:
+    """The length and temperature fields this model accepts."""
+    if _OPENAI_REASONING_MODEL.search(model):
+        return {"max_completion_tokens": max_tokens + REASONING_HEADROOM_TOKENS}
+    return {"temperature": 0.2, "max_tokens": max_tokens}
+
+
 class OpenAICompatError(PoppyError):
     """A fallback failure safe to display in worker logs and backend health."""
+
+    def __init__(self, message: str, *, refused: bool = False) -> None:
+        super().__init__(message)
+        # The endpoint rejected the request itself (bad key, unknown model,
+        # unsupported field), so sending it again would fail the same way.
+        self.refused = refused
 
 
 def _endpoint(base_url: str) -> tuple[str, bool]:
@@ -469,8 +493,7 @@ def _request_openai_compat(
                 json={
                     "model": model,
                     "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.2,
-                    "max_tokens": max_tokens,
+                    **_sampling_params(model, max_tokens),
                 },
                 extensions={"trace": trace},
             ) as resp:
@@ -486,7 +509,8 @@ def _request_openai_compat(
             403: "access denied",
             429: "rate limit exceeded",
         }.get(status, "redirected, which is not followed" if 300 <= status < 400 else unmapped)
-        raise OpenAICompatError(f"HTTP {status}: {reason}") from exc
+        refused = 400 <= status < 500 and status not in (408, 429)
+        raise OpenAICompatError(f"HTTP {status}: {reason}", refused=refused) from exc
     except httpx.TimeoutException as exc:
         raise OpenAICompatError(f"timed out after {timeout_s:.0f}s ({type(exc).__name__})") from exc
     except httpx.RequestError as exc:
@@ -591,8 +615,9 @@ def call_llm(
     callers requesting another response shape can supply their own parser, and
     callers with a small prompt can shorten ``host_timeout_s`` for both backends.
 
-    ``record_health=False`` leaves the extraction-backend health record
-    untouched, for a caller whose timeout is too short to judge the backend by.
+    ``record_health=False`` is for a caller whose timeout is too short to judge
+    the backend by. Only a request the OpenAI-compatible endpoint refused is
+    counted, and only a recorded refusal is cleared by a later answer.
 
     ``host_timeout_s`` budgets the whole call, not each backend in turn. A
     capture pass runs one extraction plus a verdict per candidate while holding
@@ -644,13 +669,21 @@ def call_llm(
                 prompt, model=chosen.model, base_url=chosen.base_url, api_key=chosen.api_key, timeout_s=remaining
             )
         except OpenAICompatError as exc:
-            if record_health:
+            # A short budget makes a slow answer look broken, but never causes a
+            # refusal. Count those for every caller, or a run of failed verdicts
+            # looks exactly like a run of "no conflict" answers.
+            if record_health or exc.refused:
                 health.record_failure("openai-compat", str(exc))
             sys.stderr.write(f"poppy consolidate: openai-compat {exc}\n")
             return []
         parsed = parser(text)
         arr = _find_json_array(text)
-        if (parsed or (arr is not None and not arr)) and record_health:
+        answered = bool(parsed) or (arr is not None and not arr)
+        if answered and not record_health:
+            recorded = health.load().clis.get("openai-compat")
+            if recorded and recorded.last_error.startswith("HTTP 4"):
+                health.record_success("openai-compat")
+        if answered and record_health:
             # An answer we could parse is the only evidence the fallback really
             # works, so extraction as a whole is healthy even if the host CLI
             # just failed. Text we cannot parse leaves the record standing.
