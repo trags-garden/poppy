@@ -8,6 +8,7 @@ CLI, MCP, dashboard, write_flow, and sync all use this store.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import uuid
@@ -381,7 +382,8 @@ class TombstoneStore:
                 "SELECT origin FROM memory_origins WHERE id = ? AND project = ? AND origin NOT LIKE '/%'",
                 (memory.id, memory.project),
             ).fetchone()
-        return row["origin"] if row else None
+        # Never the shape of an address, but it could be a login.
+        return row["origin"] if row and not re.search(r"[@:?]", row["origin"].partition("#")[0]) else None
 
     def note_removal(self, memory_id: str, remote_url: str) -> None:
         """Record that this memory leaves the remote but stays here."""

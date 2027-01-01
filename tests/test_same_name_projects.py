@@ -83,6 +83,8 @@ def _seen(engine, project):
         ("github-work:client-a/api", "client-a/api"),
         ("https://user:token@github.com/client-a/api.git/", "client-a/api"),
         ("https://proxy.example/https://user:token@github.com/client-a/api.git", "client-a/api"),
+        ("https://proxy.example/user:token@github.com/client-a/api.git", "client-a/api"),
+        ("https://proxy.example/https:/user:token@github.com/client-a/api", "client-a/api"),
         ("https://github.com/client-a/api.git?private_token=token#main", "client-a/api"),
         ("ssh://git@github.com:22/client-a/api.git", "client-a/api"),
         ("file:///srv/git/api.git", "/srv/git/api"),
@@ -208,6 +210,11 @@ def test_an_address_does_not_follow_a_memory_to_another_project(tmp_path, folder
     engine.ingest(_memory("a", project_from_cwd(str(folders[0]))))
     store = TombstoneStore(tmp_path / "memories.db")
     assert store.project_origin(engine.get("a")) == "client-a/api"
+    engine._conn.execute("UPDATE memory_origins SET origin = 'user:token@host/client-a/api'")
+    engine._conn.commit()
+    assert store.project_origin(engine.get("a")) is None
+    engine._conn.execute("UPDATE memory_origins SET origin = 'client-a/api'")
+    engine._conn.commit()
     edit_memory(engine, "a", project="web", poppy_dir=tmp_path)
     assert store.project_origin(engine.get("a")) is None
 

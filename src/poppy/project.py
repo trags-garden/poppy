@@ -119,6 +119,9 @@ def _address(url: str) -> str:
         path = url.partition(":")[2]
     else:
         local, path = True, url
+    if not local:
+        # What is left of a proxied URL can still hold "user:token@host/".
+        path = re.sub(r"^.*@[^/]*/?", "", path)
     path = path.strip("/").removesuffix(".git").lower()
     return f"/{path}" if local and path else path
 
