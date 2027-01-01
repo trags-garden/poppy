@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `poppy setup cursor` and `poppy setup codex` now ask for capture consent, as `poppy setup claude-code` does.
 - When a conflict check on a memory you save has no tool or model it may use, the memory is saved and Poppy says the check was skipped.
 - `poppy setup trags` starts the first sync itself.
+- Automatic capture applies secret redaction, including your own `poppy redaction` entries, to the chat text before extraction as well as to the memories that come back. The README lists both points.
 
 ### Fixed
 
