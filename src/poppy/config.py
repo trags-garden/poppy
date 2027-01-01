@@ -100,6 +100,9 @@ class PoppyConfig:
     # by `poppy autocapture` and the setup prompt. Both granted and denied persist.
     # Consent evidence record (GDPR Art 7(1)); never rename with CLI surface changes.
     consent: str = "pending"
+    # The same three answers for Hermes Agent, asked by `poppy setup hermes-agent`:
+    # its chats are read by the model Hermes uses, which `consent` never named.
+    hermes_consent: str = "pending"
     # Per-project capture off switch. Project names for which
     # auto-capture is disabled — a scoping control layered on top of the global
     # consent, for a sensitive repo (employer/client code) the user wants to keep
@@ -495,6 +498,12 @@ def _load_consent(config: "PoppyConfig", data: dict) -> None:
         config.consent = "granted" if bool(data["consolidate_enabled"]) else "denied"
 
 
+def _load_hermes_consent(config: "PoppyConfig", data: dict) -> None:
+    v = str(data.get("hermes_consent", "")).strip().lower()
+    if v in _CONSENT_VALUES:
+        config.hermes_consent = v
+
+
 def _load_disabled_projects(config: "PoppyConfig", data: dict) -> None:
     if isinstance(data.get("disabled_projects"), list):
         config.disabled_projects = _clean_str_list(data["disabled_projects"])
@@ -703,6 +712,7 @@ _REGISTRY: tuple[ConfigKey, ...] = (
     ),
     _key("consolidate_key_origin", default=None),
     _key("consent", default="pending", save=_default_save("consent", "pending", _identity), load=_load_consent),
+    _key("hermes_consent", default="pending", load=_load_hermes_consent),
     _key(
         "disabled_projects",
         default=[],

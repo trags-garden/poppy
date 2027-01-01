@@ -19,7 +19,7 @@ details, which this page does not repeat.
 | [`engine/`](../src/poppy/engine/) | Retrieval. `interface.py` is the `RetrievalEngine` contract, `registry.py` keeps name resolution for research callers, `seed.py` is the internal SQLite FTS5 fallback, `bloom.py` is a thin subclass of `_hybrid.py` (keywords plus vectors, then a cross-encoder rerank). Model loading lives in `_fastembed_loader.py`, `_model_holder.py` and `_model_cache.py`; `_daemon_models.py` borrows the daemon's loaded models over HTTP; `migration.py` restores enriched text and embeddings together. |
 | [`runtime.py`](../src/poppy/runtime.py) | `get_engine` builds the single `bloom` pipeline, checks its models and falls back to `seed` when dependencies or models cannot load. Old `engine` settings are ignored. `get_fast_engine` returns model-free `seed` for hooks. |
 | [`tombstones.py`](../src/poppy/tombstones.py) | The Trash store (seven-day soft delete) and sync bookkeeping: which server knows which memory, and which deletions were sent. `ui/tombstones.py` is an alias kept for old imports. |
-| [`capture/`](../src/poppy/capture/) | Building blocks of automatic capture: which receiver a chat may go to (`backend.py`), consent policy, transcript readers, window and watermark, turn cadence, the per-session lock, the reconciler (dedupe against the store before writing), the orchestrator, journal, backend health, secret redaction, and the session banner. |
+| [`capture/`](../src/poppy/capture/) | Building blocks of automatic capture: which receiver a chat may go to (`backend.py`), consent policy, transcript readers, saving from Hermes Agent through its own model (`hermes.py`), window and watermark, turn cadence, the per-session lock, the reconciler (dedupe against the store before writing), the orchestrator, journal, backend health, secret redaction, and the session banner. |
 | [`consolidation.py`](../src/poppy/consolidation.py) | The capture entry points (`consolidate_capture_event`, `consolidate_compact_event`, `consolidate_stop_event`) and the LLM backends behind `call_llm`: the own command line tool of the app the chat came from, then the OpenAI-compatible model the user chose. |
 | [`sync/`](../src/poppy/sync/) | Sync to Trags. `__init__.py` holds `sync`, `pull` and `push`; `client.py` is the HTTP client; `serializer.py` the wire format; `state.py` the sync state file; `auto.py` the trigger and background worker. |
 | [`mcp_server/`](../src/poppy/mcp_server/) | `server.py` defines the MCP tools; `daemon.py` the shared HTTP daemon, which also serves model inference; `auth.py` its token; `forwarder.py` bridges a stdio client to the daemon; `lifecycle.py` installs, starts and stops it with launchd or systemd; `assembly.py` formats recall context. |
@@ -105,12 +105,12 @@ same data directory (`~/.poppy`, or `POPPY_DIR`):
 |---|---|---|
 | CLI command | the user | `cli/main.py:main` |
 | Hook (short, must exit fast) | Claude Code, Cursor, Codex | `cli/hooks.py` |
-| Capture workers (three kinds, detached) | hooks, via `cli/hooks.py:_spawn_detached_worker` | `cli/hooks.py:_capture_worker`, `_post_compact_worker`, `_session_end_worker` |
+| Capture workers (four kinds, detached) | hooks and the Hermes plugin, via `cli/hooks.py:_spawn_detached_worker` | `cli/hooks.py:_capture_worker`, `_post_compact_worker`, `_session_end_worker`, `_hermes_store_worker` |
 | Auto-sync worker (detached) | any write, via `sync/auto.py:_spawn_worker` | `sync/auto.py:run_worker` |
 | Daemon: shared MCP over HTTP on loopback, plus model inference for other processes | a launchd or systemd service, or `poppy daemon start` (`mcp_server/lifecycle.py:start_daemon`) | `cli/main.py:serve` with HTTP transport, `mcp_server/daemon.py:create_http_app` |
 | stdio MCP server: a forwarder to the daemon, or an in-process server when no daemon answers | each MCP client running `poppy serve` | `cli/main.py:serve`, `mcp_server/forwarder.py:run_forwarder`, `mcp_server/server.py:create_mcp_server` |
 | Dashboard | `poppy ui` | `ui/server.py:create_app` |
-| Hermes plugin | Hermes Agent, inside its own Python; it runs `poppy` commands rather than importing Poppy | `setup/hermes_plugin.py.txt`, installed by `setup/hermes.py:install_for_hermes` |
+| Hermes plugin | Hermes Agent, inside its own Python; it runs `poppy` commands rather than importing Poppy. When a chat ends it asks Hermes' model between `poppy hook hermes-prepare` and `hermes-store` (`capture/hermes.py`) | `setup/hermes_plugin.py.txt`, installed by `setup/hermes.py:install_for_hermes` |
 
 Background processes are started in two styles today: `sys.argv[0]` in
 `cli/hooks.py:_spawn_detached_worker` and `sync/auto.py:_spawn_worker`, and

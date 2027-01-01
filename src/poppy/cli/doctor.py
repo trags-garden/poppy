@@ -1279,6 +1279,13 @@ def check_hermes(ctx: DoctorContext) -> None:
             str(hermes_primer),
             hint="run `poppy setup hermes-agent` to install SOUL.md guidance" if not hermes_primer_present else "",
         )
+        from poppy.capture.backend import HERMES
+        from poppy.capture.policy import evaluate, status_message
+
+        # Whether Hermes' own model answers is only known inside Hermes, so this
+        # line reports the person's choices and says nothing about the model.
+        saving = evaluate(ctx.capture.config, app=HERMES, host_cli=True, backend_broken=False)
+        line("Hermes Agent saving", "INFO", status_message(saving, cfg=ctx.capture.config, app=HERMES))
 
 
 def check_pi_adapter(ctx: DoctorContext) -> None:

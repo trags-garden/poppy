@@ -1059,6 +1059,44 @@ def _session_end_worker():
     sys.exit(0)
 
 
+@hook.command("hermes-prepare", hidden=True)
+def hermes_prepare():
+    """Called by the Hermes plugin when a chat ends: prints the prompt for Hermes' model.
+
+    Reads the chat as JSON from stdin and prints one JSON object, which is empty
+    when there is nothing to send.
+    """
+    from poppy.capture.hermes import prepare
+
+    click.echo(json.dumps(prepare(_read_hook_input())))
+
+
+@hook.command("hermes-store", hidden=True)
+def hermes_store():
+    """Called by the Hermes plugin with the model's answer. Saves in the background.
+
+    Hermes may be closing, so the work moves to a process that outlives it.
+    """
+    _spawn_detached_worker("_hermes-store-worker", _read_hook_input(), "hermes-worker.log")
+
+
+@hook.command("_hermes-store-worker", hidden=True)
+def _hermes_store_worker():
+    """Internal: save the memories found in a Hermes chat, started by hermes-store."""
+    try:
+        from poppy import writers
+
+        with writers.registered(get_poppy_dir(), "hermes"):
+            from poppy.capture.hermes import store
+            from poppy.capture.orchestrator import run_capture_worker
+
+            n = run_capture_worker(store, _read_hook_input(), milestone="session_end")
+            sys.stderr.write(f"poppy hermes worker: stored {n} memories\n")
+    except Exception as exc:
+        sys.stderr.write(f"poppy hermes worker error: {exc}\n")
+    sys.exit(0)
+
+
 @hook.command("replay-session-end")
 @click.option(
     "--last",
