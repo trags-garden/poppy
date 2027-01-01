@@ -434,7 +434,7 @@ async def test_handle_remember_check_conflicts_dry_run(fast_server, monkeypatch)
     monkeypatch.setattr(
         "poppy.consolidation.call_llm",
         lambda prompt, *, transcript_path, cfg, **kwargs: [
-            {"id": fast_server._engine.list_all(limit=5)[0].id, "confidence": 0.91, "reason": "replaces"}
+            {"id": fast_server._engine.list_all(limit=5)[0].id, "confidence": 0.91, "lost": "", "reason": "replaces"}
         ],
     )
 
@@ -465,7 +465,9 @@ async def test_handle_remember_auto_supersede_path(fast_server, monkeypatch):
 
     monkeypatch.setattr(
         "poppy.consolidation.call_llm",
-        lambda prompt, *, transcript_path, cfg, **kwargs: [{"id": old_id, "confidence": 0.91, "reason": "replaces"}],
+        lambda prompt, *, transcript_path, cfg, **kwargs: [
+            {"id": old_id, "confidence": 0.91, "lost": "", "reason": "replaces"}
+        ],
     )
 
     result = await fast_server.handle_remember(

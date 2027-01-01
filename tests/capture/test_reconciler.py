@@ -157,7 +157,7 @@ def test_contradiction_supersedes_above_threshold(
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/claude" if name == "claude" else None)
     monkeypatch.setattr(
         "poppy.consolidation.call_host_cli",
-        lambda prompt, *, cli, **kwargs: '[{"id": "existing", "confidence": 0.9, "reason": "replaces"}]',
+        lambda prompt, *, cli, **kwargs: '[{"id": "existing", "confidence": 0.9, "lost": "", "reason": "replaces"}]',
     )
 
     replacement = _mk("new", "Use bge-large for embeddings instead.")
@@ -181,7 +181,7 @@ def test_uncertain_verdict_biases_to_add(engine: SeedEngine, monkeypatch: pytest
 
     def low_confidence(prompt, *, transcript_path, cfg, **kwargs):
         called.append(prompt)
-        return [{"id": "existing", "confidence": 0.5, "reason": "maybe related"}]
+        return [{"id": "existing", "confidence": 0.5, "lost": "", "reason": "maybe related"}]
 
     monkeypatch.setattr("poppy.consolidation.call_llm", low_confidence)
 
@@ -251,7 +251,9 @@ def test_ambiguous_candidate_retrieves_once(engine: SeedEngine, monkeypatch: pyt
     # without superseding, so the assertion is purely about the retrieval count.
     monkeypatch.setattr(
         "poppy.consolidation.call_llm",
-        lambda prompt, *, transcript_path, cfg, **kwargs: [{"id": "existing", "confidence": 0.5, "reason": "maybe"}],
+        lambda prompt, *, transcript_path, cfg, **kwargs: [
+            {"id": "existing", "confidence": 0.5, "lost": "", "reason": "maybe"}
+        ],
     )
 
     [decision] = decide(engine, [_mk("new", "Use bge-large for embeddings instead.")], cfg=PoppyConfig())
@@ -269,7 +271,7 @@ def test_supersede_is_reversible_tombstone_written(
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/claude" if name == "claude" else None)
     monkeypatch.setattr(
         "poppy.consolidation.call_host_cli",
-        lambda prompt, *, cli, **kwargs: '[{"id": "existing", "confidence": 0.9, "reason": "replaces"}]',
+        lambda prompt, *, cli, **kwargs: '[{"id": "existing", "confidence": 0.9, "lost": "", "reason": "replaces"}]',
     )
 
     new = _mk("new", "Use bge-large for embeddings instead.")
@@ -408,3 +410,13 @@ def test_verdict_sees_the_whole_older_memory_or_none_of_it(engine, monkeypatch, 
     assert "Never force-push." in prompts[0]
     assert "id=huge" not in prompts[0]
     assert engine.get("huge") is not None
+
+
+@pytest.mark.parametrize("entry", [{}, {"lost": None}, {"lost": False}, {"lost": ["a detail"]}])
+def test_only_an_explicit_nothing_is_lost_replaces(engine, monkeypatch, tmp_path, entry) -> None:
+    engine.ingest(_mk("old", "Deploys run on Fridays."))
+    _verdict(monkeypatch, {"new": 1, "id": "old", "confidence": 1.0, **entry})
+    new = _mk("new", "Deploys run on Mondays.")
+    summary = reconcile_and_ingest([new], engine=engine, cfg=PoppyConfig(), poppy_dir=tmp_path)
+    assert summary.superseded == 0
+    assert engine.get("old") is not None

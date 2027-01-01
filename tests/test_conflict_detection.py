@@ -99,8 +99,8 @@ def test_detect_conflicts_filters_to_known_ids(engine: SeedEngine, monkeypatch: 
     def fake_call_llm(prompt, *, transcript_path, cfg, **kwargs):
         # Returns one real id and one bogus id.
         return [
-            {"id": "a", "confidence": 0.9, "reason": "explicit replacement"},
-            {"id": "ghost", "confidence": 0.95, "reason": "made up"},
+            {"id": "a", "confidence": 0.9, "lost": "", "reason": "explicit replacement"},
+            {"id": "ghost", "confidence": 0.95, "lost": "", "reason": "made up"},
         ]
 
     monkeypatch.setattr("poppy.consolidation.call_llm", fake_call_llm)
@@ -127,8 +127,8 @@ def test_detect_conflicts_parses_backend_text(
     raw = wrapper.format(
         json.dumps(
             [
-                {"id": "a", "confidence": 0.9, "reason": "explicit replacement"},
-                {"id": "ghost", "confidence": 0.95, "reason": "unknown memory"},
+                {"id": "a", "confidence": 0.9, "lost": "", "reason": "explicit replacement"},
+                {"id": "ghost", "confidence": 0.95, "lost": "", "reason": "unknown memory"},
                 "invalid entry",
             ]
         )
@@ -174,7 +174,7 @@ def test_detect_conflicts_clamps_confidence(engine: SeedEngine, monkeypatch: pyt
     engine.ingest(_mk("a", "use all-MiniLM"))
 
     def fake_call_llm(prompt, *, transcript_path, cfg, **kwargs):
-        return [{"id": "a", "confidence": 1.7, "reason": "high"}]
+        return [{"id": "a", "confidence": 1.7, "lost": "", "reason": "high"}]
 
     monkeypatch.setattr("poppy.consolidation.call_llm", fake_call_llm)
     new = _mk("new", "use bge-large")
@@ -187,7 +187,7 @@ def test_detect_conflicts_handles_invalid_confidence(engine: SeedEngine, monkeyp
     engine.ingest(_mk("a", "use all-MiniLM"))
 
     def fake_call_llm(prompt, *, transcript_path, cfg, **kwargs):
-        return [{"id": "a", "confidence": "high", "reason": "bad type"}]
+        return [{"id": "a", "confidence": "high", "lost": "", "reason": "bad type"}]
 
     monkeypatch.setattr("poppy.consolidation.call_llm", fake_call_llm)
     new = _mk("new", "use bge-large")
@@ -251,7 +251,9 @@ def test_remember_check_conflicts_does_not_write(
     monkeypatch.setattr("poppy.cli.main._get_engine", lambda: engine)
     monkeypatch.setattr(
         "poppy.consolidation.call_openai_compat",
-        lambda prompt, **kwargs: '[{"id": "existing", "confidence": 0.9, "reason": "explicit replacement"}]',
+        lambda prompt, **kwargs: (
+            '[{"id": "existing", "confidence": 0.9, "lost": "", "reason": "explicit replacement"}]'
+        ),
     )
 
     runner = CliRunner()
@@ -294,7 +296,7 @@ def test_remember_auto_supersede_replaces_existing(
     monkeypatch.setattr(
         "poppy.consolidation.call_llm",
         lambda prompt, *, transcript_path, cfg, **kwargs: [
-            {"id": "existing", "confidence": 0.91, "reason": "replaces"}
+            {"id": "existing", "confidence": 0.91, "lost": "", "reason": "replaces"}
         ],
     )
 

@@ -35,7 +35,7 @@ EXISTING = "Use all-MiniLM for embeddings."
 REPLACEMENT = "Use bge-large for embeddings instead."
 ANSWERS = {
     "extract": [{"type": "decision", "content": REPLACEMENT}],
-    "verdict": [{"id": "existing", "confidence": 0.9, "reason": "replaces"}],
+    "verdict": [{"id": "existing", "confidence": 0.9, "lost": "", "reason": "replaces"}],
 }
 
 
