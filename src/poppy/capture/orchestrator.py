@@ -124,7 +124,10 @@ class CapturePlan:
     prompt: str
     source_type: str
     project: str | None = None
-    transcript_path: str | None = None  # host-CLI backend detection for the LLM call
+    transcript_path: str | None = None
+    # The app the chat came from (None when unidentified). It decides which tool
+    # reads the text, for the extraction and for the conflict check after it.
+    app: str | None = None
     max_items: int = 5
     # Watermark-after-success rule: the new watermark to advance to
     # *after* a successful ingest, or
@@ -176,7 +179,7 @@ class CaptureOrchestrator:
             from poppy import consolidation
 
             llm = consolidation.call_llm
-        return llm(plan.prompt, transcript_path=plan.transcript_path, cfg=self._cfg)
+        return llm(plan.prompt, transcript_path=plan.transcript_path, cfg=self._cfg, app=plan.app)
 
     def run(self, plan: CapturePlan) -> CaptureOutcome:
         """Extract → build → ingest, then advance the watermark / soft cap /
@@ -192,7 +195,9 @@ class CaptureOrchestrator:
             project=plan.project,
             config=self._cfg,
         )
-        summary = self._reconcile(candidates, engine=self._engine, cfg=self._cfg, poppy_dir=self._poppy_dir)
+        summary = self._reconcile(
+            candidates, engine=self._engine, cfg=self._cfg, poppy_dir=self._poppy_dir, app=plan.app
+        )
 
         # --- watermark-after-success sequence, in exactly one place ---
         # Advancing the watermark only here guarantees a failed extract/ingest

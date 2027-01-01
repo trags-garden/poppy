@@ -11,6 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A `daily_use` telemetry event, for people who turned telemetry on. It records, at most once a day each, that memories were saved and that memories were given back, including through MCP lookups, automatic capture and hooks. It carries two fixed values and never any content. The README lists it with the other events.
 - If you have never answered the usage events question, Poppy now tells you once at the start of a Claude Code or Codex session that they are off and how to allow or decline them. They stay off unless you turn them on.
+- `poppy autocapture model` chooses the model that reads a chat when its app's own tool is missing or fails: a hosted model with your own key, or a local one such as Ollama. It names who will receive the text before you confirm. `poppy setup claude-code`, `cursor` and `codex` offer the same choice when it is needed.
+- `poppy autocapture status` shows which app tools were found and the model you chose, and `poppy doctor` warns for each app whose chats cannot be saved.
+
+### Changed
+
+- **Automatic capture sends a chat only to the AI tool you had it with, or to a model you chose yourself.** Before, when that tool was not installed, Poppy sent Cursor, Codex, Gemini and unrecognized chats to Claude Code if `claude` was installed, and checked every new memory for conflicts with `claude` first. Now those chats are not sent or saved until you install the app's tool or run `poppy autocapture model`, and session start tells you so. The consent text now says exactly where conversations go.
+- A model setting counts only when both the model and its address are set in Poppy, and a hosted one also needs a key. `OPENAI_BASE_URL` is no longer read, and `OPENAI_API_KEY` is sent only to `api.openai.com`. If you set only `consolidate-model` before, run `poppy autocapture model` to finish the choice. A complete choice now turns capture on without an app tool, once you have given consent.
+- `POPPY_CONSOLIDATE=1` no longer turns capture on when there is no tool or model that may read the chat.
+- `consolidate-api-key` is stored in the OS keychain, like the Trags key. A key already in `config.json` is moved there. A key belongs to one address and is never sent to another; one saved without an address has to be given again, and `poppy config set consolidate-api-key` now needs `consolidate-base-url` to be set first. Neither can be changed while `POPPY_CONSOLIDATE_BASE_URL` is set, because the variable would win.
+- `consolidate-base-url` must be an http or https address without a username or password in it.
+- `poppy setup cursor` and `poppy setup codex` now ask for capture consent, as `poppy setup claude-code` does.
+- When a conflict check on a memory you save has no tool or model it may use, the memory is saved and Poppy says the check was skipped.
 
 ## [0.4.1] - 2026-11-04
 

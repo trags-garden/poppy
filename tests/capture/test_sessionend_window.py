@@ -34,7 +34,7 @@ def _transcript(tmp_path: Path, n: int, *, marker_first: str | None = None) -> P
 
 
 @pytest.fixture
-def enabled_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SeedEngine:
+def enabled_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chosen_model: None) -> SeedEngine:
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
     monkeypatch.setenv("POPPY_CONSOLIDATE", "1")
     engine = SeedEngine(db_path=tmp_path / "memories.db")
@@ -49,7 +49,7 @@ def test_captures_early_turns_of_long_session(
     """Regression: a >60-message session no longer drops its early turns."""
     seen: dict = {}
 
-    def fake_call_llm(prompt, *, transcript_path, cfg):
+    def fake_call_llm(prompt, **kwargs):
         seen["prompt"] = prompt
         return [{"type": "decision", "content": "Use ruff for formatting."}]
 
@@ -86,7 +86,7 @@ def test_flushes_only_the_tail_after_watermark(
 ) -> None:
     captured: dict = {}
 
-    def fake_call_llm(prompt, *, transcript_path, cfg):
+    def fake_call_llm(prompt, **kwargs):
         captured["prompt"] = prompt
         return [{"type": "fact", "content": "A durable tail fact about deployment."}]
 

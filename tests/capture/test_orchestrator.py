@@ -38,13 +38,13 @@ class _RecordingReconcile:
     def __init__(self) -> None:
         self.calls: list[int] = []
 
-    def __call__(self, candidates, *, engine, cfg, poppy_dir) -> ReconcileSummary:
+    def __call__(self, candidates, *, engine, cfg, poppy_dir, app) -> ReconcileSummary:
         self.calls.append(len(candidates))
         return ReconcileSummary(added=len(candidates))
 
 
 def _llm(items):
-    def _call(prompt, *, transcript_path, cfg):
+    def _call(prompt, *, transcript_path, cfg, app):
         return list(items)
 
     return _call
@@ -191,7 +191,7 @@ def test_empty_extraction_writes_nothing_and_leaves_watermark(tmp_path: Path):
 
 
 def test_watermark_not_advanced_when_reconcile_raises(tmp_path: Path):
-    def boom(candidates, *, engine, cfg, poppy_dir):
+    def boom(candidates, *, engine, cfg, poppy_dir, app):
         raise RuntimeError("ingest failed")
 
     orch = _orch(tmp_path, llm=_llm([{"type": "fact", "content": "x"}]), reconcile=boom)
@@ -240,7 +240,7 @@ def test_soft_cap_only_counted_when_requested(tmp_path: Path):
 def test_default_llm_resolves_consolidation_call_llm(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(
         "poppy.consolidation.call_llm",
-        lambda prompt, *, transcript_path, cfg: [{"type": "fact", "content": "via default llm"}],
+        lambda prompt, *, transcript_path, cfg, app: [{"type": "fact", "content": "via default llm"}],
     )
     orch = CaptureOrchestrator(engine=object(), cfg=object(), poppy_dir=tmp_path, reconcile=_RecordingReconcile())
 

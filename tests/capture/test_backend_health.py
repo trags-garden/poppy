@@ -240,10 +240,10 @@ def test_forced_env_still_reports_a_broken_backend(monkeypatch: pytest.MonkeyPat
     """POPPY_CONSOLIDATE=1 forces capture on; it cannot make a logged-out CLI work."""
     monkeypatch.setenv("POPPY_CONSOLIDATE", "1")
     cfg = PoppyConfig()  # consent still pending — the override implies it
-    assert evaluate(cfg, backend_broken=False) is CaptureStatus.FORCED_ENV
-    assert evaluate(cfg, backend_broken=True) is CaptureStatus.WARN_BACKEND_BROKEN
+    assert evaluate(cfg, host_cli=True, backend_broken=False) is CaptureStatus.FORCED_ENV
+    assert evaluate(cfg, host_cli=True, backend_broken=True) is CaptureStatus.WARN_BACKEND_BROKEN
     # Forced on stays forced on: the operator is told, not overruled.
-    assert is_capture_enabled(cfg, backend_broken=True) is True
+    assert is_capture_enabled(cfg, host_cli=True, backend_broken=True) is True
 
 
 def test_healthy_backend_is_still_active() -> None:
@@ -340,14 +340,14 @@ def test_broken_claude_degrades_banner_and_doctor(tmp_path: Path, monkeypatch: p
 
     # Before the threshold the banner still reads active — one failure is not proof.
     assert consolidate_stop_event(payload) == 0
-    banner, _user_facing, status = _session_banner(poppy_dir, project="poppy", memory_count=0, engine_ok=True)
+    banner, _user_facing, status = _session_banner(poppy_dir, project="poppy", memory_count=0, engine_ok=True, app=None)
     assert status is CaptureStatus.ACTIVE
     assert "active" in (banner or "").lower()
 
     for _ in range(health.FAILURE_THRESHOLD - 1):
         assert consolidate_stop_event(payload) == 0
 
-    banner, user_facing, status = _session_banner(poppy_dir, project="poppy", memory_count=0, engine_ok=True)
+    banner, user_facing, status = _session_banner(poppy_dir, project="poppy", memory_count=0, engine_ok=True, app=None)
     assert status is CaptureStatus.WARN_BACKEND_BROKEN
     assert banner is not None
     assert "INACTIVE" in banner
@@ -368,7 +368,9 @@ def test_broken_claude_degrades_banner_and_doctor(tmp_path: Path, monkeypatch: p
 
     # A working backend heals the state: the next success clears the record.
     health.record_success(poppy_dir=poppy_dir)
-    _banner, _user_facing, status = _session_banner(poppy_dir, project="poppy", memory_count=0, engine_ok=True)
+    _banner, _user_facing, status = _session_banner(
+        poppy_dir, project="poppy", memory_count=0, engine_ok=True, app=None
+    )
     assert status is CaptureStatus.ACTIVE
 
 
@@ -408,7 +410,7 @@ def test_alternating_broken_backends_still_trip_the_warning(tmp_path: Path, monk
     assert recorded.clis["claude"].consecutive_failures == health.FAILURE_THRESHOLD
     assert recorded.clis["codex"].consecutive_failures == health.FAILURE_THRESHOLD
 
-    banner, user_facing, status = _session_banner(poppy_dir, project="poppy", memory_count=0, engine_ok=True)
+    banner, user_facing, status = _session_banner(poppy_dir, project="poppy", memory_count=0, engine_ok=True, app=None)
     assert status is CaptureStatus.WARN_BACKEND_BROKEN
     assert "INACTIVE" in (banner or "")
     assert user_facing is True
@@ -420,7 +422,7 @@ def _decision(mid: str, content: str) -> Memory:
         id=mid,
         content=content,
         memory_type="decision",
-        source=Source(type="manual", session_id=None, timestamp=now),
+        source=Source(type="claude-code", session_id=None, timestamp=now),
         project="poppy",
         related_to=[],
         created_at=now,
@@ -452,7 +454,7 @@ def test_a_slow_conflict_verdict_does_not_mark_the_backend_broken(
 
     assert health.load(poppy_dir).clis == {}, "a verdict must not touch the extraction health record"
     assert evaluate(cfg) is CaptureStatus.ACTIVE
-    banner, _user_facing, status = _session_banner(poppy_dir, project="poppy", memory_count=1, engine_ok=True)
+    banner, _user_facing, status = _session_banner(poppy_dir, project="poppy", memory_count=1, engine_ok=True, app=None)
     assert status is CaptureStatus.ACTIVE
     assert "INACTIVE" not in (banner or "")
 
@@ -510,13 +512,16 @@ def test_doctor_reports_remote_failure(tmp_path, monkeypatch, capsys, forced, fa
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/poppy" if name == "poppy" else None)
     if forced:
         monkeypatch.setenv("POPPY_CONSOLIDATE", "1")
-    cfg = PoppyConfig(consolidate_model="test-model", consolidate_api_key="test-key")
+    cfg = PoppyConfig(
+        consolidate_model="test-model", consolidate_base_url="https://llm.test/v1", consolidate_api_key="test-key"
+    )
     (poppy_dir / "config.json").write_text(
         json.dumps(
             {
                 "engine": "seed",
                 "consent": "granted",
                 "consolidate_model": cfg.consolidate_model,
+                "consolidate_base_url": cfg.consolidate_base_url,
                 "consolidate_api_key": cfg.consolidate_api_key,
             }
         )
@@ -576,7 +581,7 @@ def test_forced_env_still_warns_in_doctor_and_the_banner(tmp_path: Path, monkeyp
     for _ in range(health.FAILURE_THRESHOLD):
         health.record_failure("claude", "exited rc=1", poppy_dir=poppy_dir)
 
-    banner, user_facing, status = _session_banner(poppy_dir, project="poppy", memory_count=0, engine_ok=True)
+    banner, user_facing, status = _session_banner(poppy_dir, project="poppy", memory_count=0, engine_ok=True, app=None)
     assert status is CaptureStatus.WARN_BACKEND_BROKEN
     assert "INACTIVE" in (banner or "")
     assert "`claude`" in (banner or "")

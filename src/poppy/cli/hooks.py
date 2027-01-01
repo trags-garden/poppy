@@ -118,6 +118,13 @@ def _payload_host(payload: dict) -> str | None:
     return None
 
 
+def _payload_app(payload: dict) -> str | None:
+    """The app whose tool may read this chat: ``_payload_host``, plus the transcript's path."""
+    from poppy.capture.backend import app_from_payload
+
+    return app_from_payload(payload)
+
+
 def _truncate(text: str, n: int) -> str:
     if len(text) <= n:
         return text
@@ -317,7 +324,7 @@ def session_start():
 
     Prepends a one-line trust banner: "Poppy active, N memories, M
     captured last session" when capture is running, a loud INACTIVE line when the
-    install is partially broken (engine failed, no/remote-only backend), or a
+    install is partially broken (engine failed, nowhere this chat may go), or a
     consent nudge when capture is pending. Deliberate off-states (opt-out /
     env-off) stay silent. The banner makes invisible background capture
     observable.
@@ -373,7 +380,7 @@ def session_start():
 
         sections: list[str] = []
         banner, banner_user_facing, banner_status = _session_banner(
-            poppy_dir, project=project, memory_count=memory_count, engine_ok=engine_ok
+            poppy_dir, project=project, memory_count=memory_count, engine_ok=engine_ok, app=_payload_app(payload)
         )
         if banner:
             sections.append(banner)
@@ -452,7 +459,7 @@ def session_start():
 
 
 def _session_banner(
-    poppy_dir: Path, *, project: str | None, memory_count: int, engine_ok: bool
+    poppy_dir: Path, *, project: str | None, memory_count: int, engine_ok: bool, app: str | None
 ) -> tuple[str | None, bool, object | None]:
     """Render the SessionStart status banner, whether it must reach the human, and the status.
 
@@ -464,18 +471,25 @@ def _session_banner(
     ``CaptureStatus`` (or ``None`` on error) so the caller can attach funnel
     telemetry without re-evaluating the policy.
 
+    ``app`` is None when nothing identifies the app yet: a session can start
+    before its transcript has any records. Whether saving will work for it is then
+    unknown, so this asks about any app rather than announcing that it is off.
+
     Reads the capture status (ConsolidationPolicy) and the last-session capture
     count (CaptureJournal). Never raises — a banner failure must not break the
     session, so any error falls through to no banner.
     """
     try:
         from poppy.capture import health, journal
+        from poppy.capture.backend import ANY_APP, saving_off_text
         from poppy.capture.banner import is_user_facing_status, render_banner
-        from poppy.capture.policy import evaluate
+        from poppy.capture.policy import CaptureStatus, evaluate
         from poppy.config import load_config
 
         backend = health.load(poppy_dir)
-        status = evaluate(load_config(poppy_dir), project=project, backend_broken=backend.failing)
+        config = load_config(poppy_dir)
+        app = app or ANY_APP
+        status = evaluate(config, project=project, app=app, backend_broken=backend.failing)
         banner = render_banner(
             status,
             project=project,
@@ -483,6 +497,7 @@ def _session_banner(
             last_session_count=journal.last_session_count(poppy_dir),
             engine_ok=engine_ok,
             backend_cli=backend.cli,
+            saving_off=saving_off_text(app, config) if status is CaptureStatus.NEEDS_MODEL else None,
         )
         # A failed engine renders a loud INACTIVE banner regardless of status, so
         # it is user-facing on its own; otherwise defer to the status predicate.
@@ -648,7 +663,7 @@ def _stamp_last_seen(payload: dict) -> None:
     from poppy.consolidation import is_enabled
 
     project = project_from_cwd(payload.get("cwd"))
-    if is_enabled(load_config(get_poppy_dir()), project=project):
+    if is_enabled(load_config(get_poppy_dir()), project=project, app=_payload_app(payload)):
         from poppy.capture._state import stamp_last_seen
 
         stamp_last_seen(get_poppy_dir(), session_id)
@@ -819,7 +834,7 @@ def _maybe_fire_capture(payload: dict) -> None:
     # Respect the per-project capture off switch as well as global
     # consent — a disabled repo must not even spawn the capture worker.
     project = project_from_cwd(payload.get("cwd"))
-    if not is_enabled(load_config(get_poppy_dir()), project=project):
+    if not is_enabled(load_config(get_poppy_dir()), project=project, app=_payload_app(payload)):
         return
 
     from poppy.capture.cadence import register_turn, should_capture, soft_cap_reached
@@ -879,7 +894,7 @@ def post_compact():
         from poppy.consolidation import is_enabled
 
         project = project_from_cwd(payload.get("cwd"))
-        if not is_enabled(load_config(get_poppy_dir()), project=project):
+        if not is_enabled(load_config(get_poppy_dir()), project=project, app=_payload_app(payload)):
             sys.exit(0)
     except Exception as exc:
         sys.stderr.write(f"poppy post-compact hook error: {exc}\n")
@@ -998,7 +1013,7 @@ def session_end():
         from poppy.consolidation import is_enabled
 
         project = project_from_cwd(payload.get("cwd"))
-        if not is_enabled(load_config(get_poppy_dir()), project=project):
+        if not is_enabled(load_config(get_poppy_dir()), project=project, app=_payload_app(payload)):
             sys.exit(0)
     except Exception as exc:
         sys.stderr.write(f"poppy session-end hook error: {exc}\n")

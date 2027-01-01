@@ -9,9 +9,12 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
+
+if TYPE_CHECKING:
+    from poppy.config import StoredKey
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -30,7 +33,6 @@ class _CaptureContext:
     config: Any
     health: Any
     status: Any
-    expected: bool
 
 
 @dataclass
@@ -339,72 +341,74 @@ def check_storage(ctx: DoctorContext) -> None:
     ctx.poppy_dir = poppy_dir
 
 
-def check_trags_key(ctx: DoctorContext) -> None:
+def _plaintext_key_problem(ctx: DoctorContext, key: "StoredKey", set_again: str) -> tuple[str, str]:
+    """Detail and hint for an API key that sits in config.json instead of the OS keychain."""
+    from poppy import keychain
     from poppy.cli import main as _main
+    from poppy.config import CONFIG_FILENAME
 
-    line = ctx.line
-    poppy_dir = ctx.poppy_dir
-
-    from poppy.config import CONFIG_FILENAME, TRAGS_API_KEY_ENV, trags_api_key_location
-
-    env_key_set = bool(os.environ.get(TRAGS_API_KEY_ENV))
-    key_location = trags_api_key_location(poppy_dir)
-    if key_location == "config-file":
-        # Plaintext in config.json is the documented fallback, not the intended
-        # home: say why the keychain was skipped, so an upgrade that silently
-        # fell back is visible here and fixable. Checked ahead of the
-        # env override deliberately, POPPY_TRAGS_API_KEY changes which key is
-        # USED, not whether a secret sits on disk, so acting on this line's own
-        # hint must not silence it while the file copy is still there.
-        from poppy import keychain
-
-        config_path = poppy_dir / CONFIG_FILENAME
-        # Report the mode actually on disk. save_config writes 0600, but a file
-        # predating that, a manual edit or a restore can be looser, and nothing
-        # tightens it while the key stays in the file.
-        mode = safe_read(lambda: config_path.stat().st_mode & 0o777, None)
-        if mode is None:
-            mode_note = "file mode unreadable"
-        elif mode & 0o077:
-            mode_note = f"file mode {mode:04o}, readable beyond the owner"
-        else:
-            mode_note = f"file mode {mode:04o}"
-        # Nothing on disk records WHY the fallback happened, so read the
-        # classification this process recorded when it stored the key, and probe
-        # the session when there is none. Same classifier `config set` uses, so
-        # the two surfaces cannot disagree.
-        reason = {
-            keychain.PROBE_NO_BACKEND: "no usable OS keychain backend here",
-            keychain.PROBE_WRITE_REJECTED: "the OS keychain rejected the write",
-            keychain.PROBE_READBACK_FAILED: "the OS keychain could not be read back in this session",
-            # Only doctor reaches this one: the fallback happened in an earlier
-            # session and this one is healthy, so do not report a failure that
-            # is not happening here.
-            keychain.PROBE_OK: "the OS keychain is usable in this session, so the key can be moved into it",
-        }.get(
-            _main._trags_key_keychain_failure(poppy_dir),
-            "the OS keychain could not be used for the key in this session",
+    # Plaintext in config.json is the documented fallback, not the intended
+    # home: say why the keychain was skipped, so an upgrade that silently
+    # fell back is visible here and fixable.
+    env_key_set = bool(os.environ.get(key.env))
+    config_path = ctx.poppy_dir / CONFIG_FILENAME
+    # Report the mode actually on disk. save_config writes 0600, but a file
+    # predating that, a manual edit or a restore can be looser, and nothing
+    # tightens it while the key stays in the file.
+    mode = safe_read(lambda: config_path.stat().st_mode & 0o777, None)
+    if mode is None:
+        mode_note = "file mode unreadable"
+    elif mode & 0o077:
+        mode_note = f"file mode {mode:04o}, readable beyond the owner"
+    else:
+        mode_note = f"file mode {mode:04o}"
+    # Nothing on disk records WHY the fallback happened, so read the
+    # classification this process recorded when it stored the key, and probe
+    # the session when there is none. Same classifier `config set` uses, so
+    # the two surfaces cannot disagree.
+    reason = {
+        keychain.PROBE_NO_BACKEND: "no usable OS keychain backend here",
+        keychain.PROBE_WRITE_REJECTED: "the OS keychain rejected the write",
+        keychain.PROBE_READBACK_FAILED: "the OS keychain could not be read back in this session",
+        # Only doctor reaches this one: the fallback happened in an earlier
+        # session and this one is healthy, so do not report a failure that
+        # is not happening here.
+        keychain.PROBE_OK: "the OS keychain is usable in this session, so the key can be moved into it",
+    }.get(
+        _main._stored_key_failure(key, ctx.poppy_dir),
+        "the OS keychain could not be used for the key in this session",
+    )
+    detail = f"config.json (plaintext, {mode_note}; {reason})"
+    if env_key_set:
+        detail += f"; {key.env} is set and takes precedence, but the file copy is still on disk"
+    hints = []
+    if mode is not None and mode & 0o077:
+        hints.append(f"Restrict it with `chmod 600 {config_path}`.")
+    if env_key_set:
+        # The usual "use the env var" advice is already satisfied here, so
+        # the only remaining action is removing the copy it shadows.
+        hints.append(
+            f'Drop the file copy with `poppy config set {key.setting} ""`; {key.env} already supplies the key.'
         )
-        detail = f"config.json (plaintext, {mode_note}; {reason})"
-        if env_key_set:
-            detail += f"; {TRAGS_API_KEY_ENV} is set and takes precedence, but the file copy is still on disk"
-        hints = []
-        if mode is not None and mode & 0o077:
-            hints.append(f"Restrict it with `chmod 600 {config_path}`.")
-        if env_key_set:
-            # The usual "use the env var" advice is already satisfied here, so
-            # the only remaining action is removing the copy it shadows.
-            hints.append(
-                'Drop the file copy with `poppy config set trags-api-key ""`; '
-                f"{TRAGS_API_KEY_ENV} already supplies the key."
-            )
-        else:
-            hints.append(
-                f"Prefer {TRAGS_API_KEY_ENV} in the environment, or re-run "
-                "`poppy config set trags-api-key <usr_xxxxx>` from an interactive login session."
-            )
-        line("Trags key", "WARN", detail, hint=" ".join(hints))
-    elif env_key_set:
+    else:
+        hints.append(f"Prefer {key.env} in the environment, or re-run `{set_again}` from an interactive login session.")
+    return detail, " ".join(hints)
+
+
+def check_trags_key(ctx: DoctorContext) -> None:
+    line = ctx.line
+
+    from poppy.config import TRAGS_API_KEY_ENV, TRAGS_KEY, trags_api_key_location
+
+    key_location = trags_api_key_location(ctx.poppy_dir)
+    if key_location == "config-file":
+        # Checked ahead of the env override deliberately, POPPY_TRAGS_API_KEY
+        # changes which key is USED, not whether a secret sits on disk, so acting
+        # on this line's own hint must not silence it while the file copy is
+        # still there.
+        detail, hint = _plaintext_key_problem(ctx, TRAGS_KEY, "poppy config set trags-api-key <usr_xxxxx>")
+        line("Trags key", "WARN", detail, hint=hint)
+    elif os.environ.get(TRAGS_API_KEY_ENV):
         line("Trags key", "OK", f"{TRAGS_API_KEY_ENV} env")
     elif key_location == "keychain-unreadable":
         line(
@@ -417,6 +421,19 @@ def check_trags_key(ctx: DoctorContext) -> None:
         line("Trags key", "OK", "none (Trags sync not configured; optional)")
     else:
         line("Trags key", "OK", "keychain")
+
+
+def check_model_key(ctx: DoctorContext) -> None:
+    """Report where the chosen model's key is stored. Silent when there is none."""
+    from poppy.capture.backend import CHOOSE_COMMAND
+    from poppy.config import CONSOLIDATE_KEY, stored_key_location
+
+    key_location = stored_key_location(CONSOLIDATE_KEY, ctx.poppy_dir)
+    if key_location == "config-file":
+        detail, hint = _plaintext_key_problem(ctx, CONSOLIDATE_KEY, CHOOSE_COMMAND)
+        ctx.line("model key", "WARN", detail, hint=hint)
+    elif key_location == "keychain":
+        ctx.line("model key", "OK", "keychain")
 
 
 def check_custom_redaction(ctx: DoctorContext) -> None:
@@ -692,25 +709,31 @@ def check_engine(ctx: DoctorContext) -> None:
 def _prepare_capture(ctx: DoctorContext) -> None:
     poppy_dir = ctx.poppy_dir
 
-    # Resolve auto-capture consent + status once. The per-client "capture
-    # liveness" lines below only treat a missing capture as a WARN when the user
-    # has actually granted consent, otherwise "no capture yet" is the expected
-    # fresh-install default, not a fault. The auto-capture summary line at the
-    # end reuses these.
+    # Resolve auto-capture consent + status once, for the auto-capture summary
+    # line at the end.
     from poppy.capture import health as _capture_health
-    from poppy.capture.policy import ENABLED_STATUSES
     from poppy.capture.policy import evaluate as _evaluate_capture
     from poppy.config import load_config as _load_capture_config
 
     capture_cfg = _load_capture_config(poppy_dir)
     backend_health = _capture_health.load(poppy_dir)
     cap_status = _evaluate_capture(capture_cfg, backend_broken=backend_health.failing)
-    # "Is capture actually expected to run right now", the effective state, not
-    # just stored consent. Covers the POPPY_CONSOLIDATE=1 forced-on case (consent
-    # may still read pending) so per-client liveness flags a truly dead capture
-    # instead of hiding behind "consent pending".
-    capture_expected = cap_status in ENABLED_STATUSES
-    ctx.capture = _CaptureContext(capture_cfg, backend_health, cap_status, capture_expected)
+    ctx.capture = _CaptureContext(capture_cfg, backend_health, cap_status)
+
+
+def _capture_expected(ctx: DoctorContext, app: str) -> bool:
+    """Whether chats from ``app`` should be producing captures right now.
+
+    The per-client "capture liveness" lines only treat a missing capture as a
+    WARN when they should: with consent pending, or no tool or model that may
+    read this app's chats, "no capture yet" is expected and not a dead hook. This
+    is the effective state, not just stored consent, so the POPPY_CONSOLIDATE=1
+    forced-on case (consent may still read pending) flags a truly dead capture
+    instead of hiding behind "consent pending".
+    """
+    from poppy.capture.policy import is_capture_enabled
+
+    return is_capture_enabled(ctx.capture.config, app=app, backend_broken=ctx.capture.health.failing)
 
 
 # A client started outside a shell, such as from the Dock, gets about this PATH.
@@ -1003,7 +1026,7 @@ def check_cursor(ctx: DoctorContext) -> None:
 
     line = ctx.line
     poppy_dir = ctx.poppy_dir
-    capture_expected = ctx.capture.expected
+    capture_expected = _capture_expected(ctx, "cursor")
 
     # Cursor rejects the whole file if any hook event name is unknown. Preserve
     # user entries during setup, but make that otherwise silent failure visible.
@@ -1106,7 +1129,7 @@ def check_codex(ctx: DoctorContext) -> None:
 
     line = ctx.line
     poppy_dir = ctx.poppy_dir
-    capture_expected = ctx.capture.expected
+    capture_expected = _capture_expected(ctx, "codex")
 
     # Codex hooks are trust-gated by a command hash. Presence proves setup wrote
     # the expected lifecycle subset; a journal record proves Codex has actually
@@ -1292,9 +1315,9 @@ def check_auto_capture(ctx: DoctorContext) -> None:
 
     # Auto-capture status: report the granular consent + backend
     # state from the ConsolidationPolicy, not a bare enabled/disabled bool, so
-    # "consent pending" and the silent-breakage cases (remote-only, no backend)
-    # are distinguishable and each hint points at the real fix. Reuses the
-    # cap_status resolved once above.
+    # "consent pending" and the silent-breakage cases (nowhere a chat may go,
+    # every extraction failing) are distinguishable and each hint points at the
+    # real fix. Reuses the cap_status resolved once above.
     from poppy.capture.policy import CaptureStatus, status_message
 
     capture_doctor = {
@@ -1309,10 +1332,10 @@ def check_auto_capture(ctx: DoctorContext) -> None:
         CaptureStatus.DISABLED_OPT_OUT: ("OK", ""),
         CaptureStatus.DISABLED_ENV: ("OK", ""),
         CaptureStatus.DISABLED_PROJECT: ("OK", ""),
-        # The status message below already spells out the same "install a host
-        # CLI" instruction, so no separate hint here.
-        CaptureStatus.WARN_REMOTE_ONLY: ("WARN", ""),
-        # A host CLI on PATH that fails every extraction: the counter
+        # The status message below already says how to fix it, so no separate
+        # hint here.
+        CaptureStatus.NEEDS_MODEL: ("WARN", ""),
+        # A tool or model that fails every extraction: the counter
         # and the last stderr tail come from the recorded backend health.
         CaptureStatus.WARN_BACKEND_BROKEN: (
             "WARN",
@@ -1320,13 +1343,9 @@ def check_auto_capture(ctx: DoctorContext) -> None:
             if backend_health.cli == "openai-compat"
             else f"check that `{backend_health.cli or 'your host CLI'}` runs and is logged in",
         ),
-        CaptureStatus.DISABLED_NO_BACKEND: (
-            "WARN",
-            "install a supported host CLI (claude/cursor-agent/codex/gemini) for free local capture",
-        ),
     }
     status_kind, status_hint = capture_doctor.get(cap_status, ("WARN", ""))
-    status_detail = status_message(cap_status)
+    status_detail = status_message(cap_status, cfg=capture_cfg)
     if cap_status is CaptureStatus.WARN_BACKEND_BROKEN:
         # The tail is the host CLI's own stderr, and an auth failure can echo back
         # the credential it rejected. Doctor output is what people paste into bug
@@ -1341,6 +1360,40 @@ def check_auto_capture(ctx: DoctorContext) -> None:
             f"Poppy {backend_health.poppy_version} on {backend_health.last_failure_date})."
         )
     line("auto-capture", status_kind, status_detail, hint=status_hint)
+
+
+def check_app_tools(ctx: DoctorContext) -> None:
+    """WARN for each app Poppy has capture hooks in whose chats have nowhere to go.
+
+    The summary line asks whether capture works for any app, so one app with a
+    missing tool would otherwise read as fine next to another that works.
+    """
+    from poppy.capture.backend import APPS, saving_off_text
+    from poppy.capture.policy import CaptureStatus
+    from poppy.capture.policy import evaluate as _evaluate_capture
+    from poppy.setup.claude_code import (
+        claude_code_plugin_install,
+        has_any_codex_poppy_hook,
+        has_any_cursor_poppy_hook,
+        is_hook_installed,
+    )
+
+    claude_dir = ctx.daemon.claude_dir
+    capture_events = ("UserPromptSubmit", "SessionEnd", "PostCompact")
+    hooked = {
+        "claude-code": lambda: (
+            claude_code_plugin_install(claude_dir) is not None
+            or any(is_hook_installed(claude_dir, event) for event in capture_events)
+        ),
+        "cursor": has_any_cursor_poppy_hook,
+        "codex": has_any_codex_poppy_hook,
+    }
+    for app, has_hooks in hooked.items():
+        # Consent, opt-out and the env switch are the summary line's to report.
+        if _evaluate_capture(ctx.capture.config, app=app) is not CaptureStatus.NEEDS_MODEL:
+            continue
+        if safe_read(has_hooks, False):
+            ctx.line(f"{APPS[app].label} saving", "WARN", saving_off_text(app, ctx.capture.config))
 
 
 def check_remote_capture(ctx: DoctorContext) -> None:
@@ -1433,6 +1486,7 @@ def run_doctor() -> None:
         ctx.line("remaining checks", "SKIP", "fix config.json to run these checks")
         raise SystemExit(1) from None
     check_trags_key(ctx)
+    check_model_key(ctx)
     check_custom_redaction(ctx)
     _prepare_daemon(ctx)
     check_daemon(ctx)
@@ -1450,6 +1504,7 @@ def run_doctor() -> None:
     check_hermes(ctx)
     check_pi_adapter(ctx)
     check_auto_capture(ctx)
+    check_app_tools(ctx)
     check_remote_capture(ctx)
     check_last_capture(ctx)
     check_capture_state(ctx)

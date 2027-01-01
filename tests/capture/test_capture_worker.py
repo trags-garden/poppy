@@ -59,7 +59,7 @@ def _codex_transcript(tmp_path: Path, n: int = 6) -> Path:
 
 
 @pytest.fixture
-def enabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SeedEngine:
+def enabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chosen_model: None) -> SeedEngine:
     monkeypatch.setenv("POPPY_DIR", str(tmp_path))
     monkeypatch.setenv("POPPY_CONSOLIDATE", "1")
     engine = SeedEngine(db_path=tmp_path / "memories.db")
@@ -99,7 +99,7 @@ def test_no_turn_extracted_twice_across_fire_and_backstop(
     ]
     prompts: list[str] = []
 
-    def fake_call_llm(prompt, *, transcript_path, cfg):
+    def fake_call_llm(prompt, **kwargs):
         prompts.append(prompt)
         return [{"type": "fact", "content": facts[(len(prompts) - 1) % len(facts)]}]
 
@@ -244,6 +244,7 @@ def _fake_popen(spawned: list):
     return FakeProc
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_user_prompt_submit_fires_capture_on_nth_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from click.testing import CliRunner
 
@@ -292,6 +293,7 @@ def test_user_prompt_submit_no_capture_when_disabled(tmp_path: Path, monkeypatch
     assert spawned == []  # disabled → never spawns a capture worker
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_codex_user_prompt_cadence_ignores_soft_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from click.testing import CliRunner
 

@@ -143,6 +143,7 @@ def test_remember_supersedes_unknown_id_raises_keyerror(engine, tmp_path):
         remember(engine, tmp_path, content="x", supersedes="mem_doesnotexist")
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_remember_check_mode_is_dry_run(engine, tmp_path, monkeypatch, _no_autosync):
     first = remember(engine, tmp_path, content="use all-MiniLM", memory_type="decision", project="poppy")
     _conflict_llm(monkeypatch, first.memory.id, confidence=0.91)
@@ -178,6 +179,7 @@ def test_remember_check_mode_with_supersedes_is_dry_run(engine, tmp_path, _no_au
     assert _no_autosync == [], "check mode never triggers autosync"
 
 
+@pytest.mark.usefixtures("chosen_model")
 def test_remember_auto_supersede(engine, tmp_path, monkeypatch, _no_autosync):
     first = remember(engine, tmp_path, content="use all-MiniLM", memory_type="decision", project="poppy")
     _conflict_llm(monkeypatch, first.memory.id, confidence=0.91)

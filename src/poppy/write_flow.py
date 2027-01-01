@@ -76,8 +76,8 @@ class RememberResult:
     (``off``/``suggest``/``auto``/``check``). ``conflicts`` are the detected
     conflicts (empty unless detection ran). ``superseded_id`` is the id of the
     memory that was tombstoned, if this write superseded one. ``conflict_error``
-    carries a human message when conflict detection raised — the write still
-    proceeds, mirroring the pre-extraction behavior.
+    carries a human message when conflict detection raised or was skipped — the
+    write still proceeds, mirroring the pre-extraction behavior.
     """
 
     memory: Memory | None
@@ -145,9 +145,12 @@ def remember(
     conflict_error: str | None = None
     if mode != "off" and not supersedes:
         from poppy.capture.reconciler import detect_conflicts, pick_auto_supersede
+        from poppy.errors import ConflictCheckSkipped
 
         try:
             conflicts = detect_conflicts(engine, memory, cfg=cfg)
+        except ConflictCheckSkipped as exc:
+            conflict_error = str(exc)
         except Exception as exc:
             conflicts = []
             conflict_error = f"conflict detection failed: {exc}"
