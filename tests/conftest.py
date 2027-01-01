@@ -170,3 +170,13 @@ def synced_state():
         )
 
     return make
+
+
+@pytest.fixture(autouse=True)
+def _sync_question_answered(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Count "what may sync?" as answered, so sync tests can push from a bare store.
+
+    Tests about the question itself ask for it with ``@pytest.mark.sync_question``.
+    """
+    if request.node.get_closest_marker("sync_question") is None:
+        monkeypatch.setattr("poppy.sync.choice.SyncChoice.answered", lambda self, url: True)

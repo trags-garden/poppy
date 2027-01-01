@@ -31,6 +31,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from poppy.config import load_config, parse_setting, update_config
 from poppy.runtime import get_poppy_dir
+from poppy.sync.choice import SyncChoice, apply_answer, prepare_answer
 
 _DEFAULT_POLL_INTERVAL_S = 2.0
 _MAX_POLL_INTERVAL_S = 60.0
@@ -99,9 +100,8 @@ def _valid_for_line(seconds: float) -> str:
     return f"This code is valid for {minutes} {unit}."
 
 
-def run_device_code_flow(api_url_override: str | None = None) -> None:
-    """Walk the device-code flow end-to-end. Prints progress to stdout."""
-    poppy_dir = get_poppy_dir()
+def server_url(poppy_dir, api_url_override: str | None) -> str:
+    """The server this setup will connect to."""
     cfg = load_config(poppy_dir)
     try:
         base_url = parse_setting(
@@ -109,12 +109,22 @@ def run_device_code_flow(api_url_override: str | None = None) -> None:
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
-    base_url = base_url.rstrip("/")
+    return base_url.rstrip("/")
+
+
+def run_device_code_flow(api_url_override: str | None = None, *, choice: SyncChoice | None = None) -> None:
+    """Walk the device-code flow end-to-end. Prints progress to stdout.
+
+    ``choice`` is the person's answer about what to sync, saved together with
+    the key. Without one the machine connects, but uploads wait for the answer.
+    """
+    poppy_dir = get_poppy_dir()
+    base_url = server_url(poppy_dir, api_url_override)
 
     click.echo(f"Connecting to {base_url}…")
 
     for attempt in range(1, _MAX_SETUP_ATTEMPTS + 1):
-        if _run_device_code_attempt(poppy_dir, base_url, api_url_override):
+        if _run_device_code_attempt(poppy_dir, base_url, api_url_override, choice):
             return
 
         # sys.stdin is None when the command starts with stdin closed.
@@ -126,7 +136,9 @@ def run_device_code_flow(api_url_override: str | None = None) -> None:
         sys.stdin.readline()
 
 
-def _run_device_code_attempt(poppy_dir, base_url: str, api_url_override: str | None) -> bool:
+def _run_device_code_attempt(
+    poppy_dir, base_url: str, api_url_override: str | None, choice: SyncChoice | None = None
+) -> bool:
     """Run one pairing attempt and return false when its code has expired."""
 
     # Ephemeral key pair for this attempt. The private key stays in memory and
@@ -225,7 +237,12 @@ def _run_device_code_attempt(poppy_dir, base_url: str, api_url_override: str | N
                 config.set("trags-api-key", api_key)
                 if api_url_override:
                     config.set("trags-api-url", base_url)
+                if choice is not None:
+                    # In the same write as the key, so no sync can run between them.
+                    apply_answer(config, base_url, choice)
 
+            if choice is not None:
+                prepare_answer(poppy_dir, base_url, choice)
             update_config(poppy_dir, connect)
             from poppy.config import trags_api_key_location
 
@@ -242,7 +259,6 @@ def _run_device_code_attempt(poppy_dir, base_url: str, api_url_override: str | N
                     "\n✓ Connected. This session could not confirm where the key was stored; "
                     "run `poppy doctor` to check."
                 )
-            click.echo("  Try: poppy sync run")
             return True
 
         if poll.status_code == 202:

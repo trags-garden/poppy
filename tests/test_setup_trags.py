@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
 from poppy.setup.trags import _OAEP, _decrypt_api_key, _generate_device_keypair
+from poppy.sync.choice import SyncChoice
 
 
 class _TerminalInput(io.StringIO):
@@ -110,9 +111,11 @@ def test_connected_line_names_the_resolved_config_path(tmp_path, monkeypatch, ca
     monkeypatch.setattr(httpx, "post", fake_post)
     monkeypatch.setattr(httpx, "get", fake_get)
 
-    setup_trags.run_device_code_flow(api_url_override=api_url)
+    setup_trags.run_device_code_flow(api_url_override=api_url, choice=SyncChoice(left_out=("client-acme",)))
+    saved = config_module.load_config(tmp_path)
     if api_url:
-        assert config_module.load_config(tmp_path).trags_api_url == api_url
+        assert saved.trags_api_url == api_url
+    assert saved.sync_choice == {"servers": [saved.trags_api_url], "left_out": ["client-acme"], "no_project": False}
 
     out = capsys.readouterr().out
     if location == "config-file":
@@ -122,7 +125,6 @@ def test_connected_line_names_the_resolved_config_path(tmp_path, monkeypatch, ca
         assert "saved in" not in out
     assert "~/.poppy/config.json" not in out
     assert key not in out
-    assert "Try: poppy sync run" in out
 
 
 @pytest.mark.parametrize("api_url", ["ftp://nope", "http://attacker.example:8080", ""])

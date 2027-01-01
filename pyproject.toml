@@ -108,6 +108,7 @@ testpaths = ["tests"]
 pythonpath = ["src", "."]
 markers = [
     "slow: marks tests as slow (require API keys, network)",
+    "sync_question: the test starts with the sync question unanswered",
 ]
 
 [dependency-groups]

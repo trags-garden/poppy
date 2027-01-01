@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A `daily_use` telemetry event, for people who turned telemetry on. It records, at most once a day each, that memories were saved and that memories were given back, including through MCP lookups, automatic capture and hooks. It carries two fixed values and never any content. The README lists it with the other events.
 - If you have never answered the usage events question, Poppy now tells you once at the start of a Claude Code or Codex session that they are off and how to allow or decline them. They stay off unless you turn them on.
+- **Poppy asks before sync uploads anything.** `poppy setup trags` shows your projects and asks which to leave out, before it connects. Without a terminal, pass `--all` or `--leave-out NAME`. Nothing is uploaded until the question is answered, also with a key set by hand or through `POPPY_TRAGS_API_KEY`: run `poppy sync choose`. Machines that already sync keep syncing everything. Going back to an older Poppy loses the list, and that version then uploads every project.
+- `poppy sync projects`, `poppy sync leave-out` and `poppy sync include` show and change what syncs. A left-out project stays on this machine in both directions, except that forgetting a memory Trags already has still deletes it there, without sending its text. When you leave a project out, Poppy offers to remove what this machine already synced from Trags, and keeps the copies here. Including the project again puts them back.
 - `poppy autocapture model` chooses the model that reads a chat when its app's own tool is missing or fails: a hosted model with your own key, or a local one such as Ollama. It names who will receive the text before you confirm. `poppy setup claude-code`, `cursor` and `codex` offer the same choice when it is needed.
 - **Poppy can save memories when a Hermes Agent chat ends, using the model Hermes itself uses.** Run `poppy setup hermes-agent` again to get it. Setup asks first, separately from the other apps, and nothing is sent until you say yes. `auxiliary.poppy_capture` in Hermes' `config.yaml` picks another model for it.
 - `poppy setup hermes-agent --project NAME` sets a default project for memories from a Hermes profile.
@@ -25,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `consolidate-base-url` must be an http or https address without a username or password in it.
 - `poppy setup cursor` and `poppy setup codex` now ask for capture consent, as `poppy setup claude-code` does.
 - When a conflict check on a memory you save has no tool or model it may use, the memory is saved and Poppy says the check was skipped.
+- `poppy setup trags` starts the first sync itself.
+
+### Fixed
+
+- A first sync of more than 120 memories now finishes by itself. Poppy waits when Trags asks it to slow down, instead of stopping until the next saved memory.
 
 ## [0.4.1] - 2026-11-04
 

@@ -31,21 +31,26 @@ how the watermark advances are exactly as described above.
 from __future__ import annotations
 
 import logging
+import time
+import uuid
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from poppy.db import write_gate
 from poppy.engine._timestamps import utc_iso
 from poppy.engine.interface import RetrievalEngine
 from poppy.models import Memory
+from poppy.sync import choice as sync_choice
 from poppy.sync.client import (
     TragsAuthError,
     TragsClient,
     TragsConflictError,
     TragsError,
     TragsQuotaError,
+    TragsRateLimitError,
     TragsResponseError,
     TragsTransportError,
 )
@@ -84,6 +89,7 @@ __all__ = [
     "TragsConflictError",
     "TragsError",
     "TragsQuotaError",
+    "TragsRateLimitError",
     "TragsTransportError",
 ]
 
@@ -95,6 +101,8 @@ class PushResult:
     skipped: int
     errors: int
     rejected: int = 0
+    # Nothing was uploaded, because nobody has said yet what may be.
+    needs_answer: bool = False
 
 
 @dataclass
@@ -128,6 +136,10 @@ class SyncResult:
 # `sync.lock` + its `writers.registered` entry (which blocks `poppy encrypt`) the
 # entire time. Bounds the lock hold to ~K x timeout; the worker then backs off.
 MAX_CONSECUTIVE_TRANSPORT_FAILURES = 3
+
+# The server counts writes per minute, so one wait is normally enough. A row still
+# refused after this many is recorded as an error instead.
+MAX_RATE_LIMIT_WAITS = 5
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +208,7 @@ def push(
     tombstone_preview: dict[str, Tombstone | None] | None = None,
     known_ids_preview: set[str] | None = None,
     live_versions_preview: dict[str, str] | None = None,
+    on_wait: Callable[[float, int, int], None] | None = None,
 ) -> PushResult:
     """Send local memories + tombstones to Trags.
 
@@ -214,8 +227,18 @@ def push(
     remote with this client in this same cycle — ``sync()`` sets it after a clean
     pull — so a push with nothing to send skips its own probe rather than buying
     the same proof a second time.
+
+    Only what the person agreed to goes out (see ``sync/choice.py``). A memory in
+    a left-out project is never sent, and forgetting one sends its id alone.
+
+    When the server asks to slow down, push waits and carries on. ``on_wait`` is
+    told the seconds, the rows sent so far and the rows in this push.
     """
     remote = get_remote(state, client.base_url)
+    # Before anything is saved below: a store that never uploaded must not look
+    # like one that did.
+    choice = sync_choice.read(poppy_dir) if dry_run else sync_choice.settle(poppy_dir)
+    owed = {key: token for key, token in remote.owed_push.items() if key == "*" or key not in choice.left_out_keys()}
 
     # The watermark NEVER MOVES PAST NOW. A row stamped in the future — a skewed
     # clock, a bad import — is a real local write and is still sent, but letting it
@@ -376,16 +399,25 @@ def push(
     # write per local write) and could RESURRECT a cross-device deletion (re-send
     # a stale row the server upserts back to deleted_at=null).
     candidates: list[tuple[str, str, object]] = []
+    # Rows sent only because their project is included again. They are older than
+    # the watermark, so they neither move nor freeze it.
+    catching_up: set[str] = set()
+    catch_up_done = True
 
     # Canonical UTC spelling keeps the live filter and candidate ordering
     # independent of the offset an importer supplied.
     for memory in engine.list_all(filters=None, limit=10**9):
         if dry_run and tombstone_preview and tombstone_preview.get(memory.id) is not None:
             continue  # The dry-run pull would have deleted this live row.
-        iso = utc_iso(memory.updated_at)
-        if watermark and iso <= watermark:
+        if not choice.may_upload(memory.project, client.base_url):
             skipped += 1
             continue
+        iso = utc_iso(memory.updated_at)
+        if watermark and iso <= watermark:
+            if "*" not in owed and sync_choice.project_key(memory.project) not in owed:
+                skipped += 1
+                continue
+            catching_up.add(memory.id)
         if use_pulled_versions and (
             (dry_run and live_versions_preview and memory.id in live_versions_preview)
             # Membership first: hashing every row on each push is wasted work for
@@ -425,18 +457,62 @@ def push(
         iso = utc_iso(ts.tombstoned_at)
         if ts.memory.id not in known_ids or remote_url in ts.sent_remotes or remote_url in ts.rejected_remotes:
             continue
+        if ts.superseded_by is not None and not choice.may_upload(ts.memory.project, client.base_url):
+            continue  # Replaced, not forgotten: an edit, and edits in a left-out project stay here.
         candidates.append((iso, "tomb", ts))
 
     # Oldest first; only live candidates participate in the watermark.
     candidates.sort(key=lambda c: c[0])
 
+    def below(stop_iso: str) -> str | None:
+        """The furthest the watermark may go when the row at ``stop_iso`` is not done."""
+        done = [
+            c_iso
+            for c_iso, kind, row in candidates
+            if kind == "live" and row.id not in catching_up and c_iso < stop_iso and carries_watermark(c_iso)  # type: ignore[attr-defined]
+        ]
+        return max(done) if done else watermark
+
+    def save_progress(stop_iso: str) -> None:
+        """Keep what is done before a long wait, so a stopped push doesn't start over."""
+        tombstones.note_remote_memories(accepted_ids, client.base_url)
+        tombstones.mark_sent(accepted_tombstones, client.base_url)
+        reached = new_watermark if watermark_locked else below(stop_iso)
+
+        def _save(r: RemoteState) -> None:
+            r.last_pushed_at = reached
+            r.push_watermark_v = PUSH_WATERMARK_VERSION
+            if repush_stamp is not None:
+                r.repush_done_for = repush_stamp
+
+        mutate_remote(poppy_dir, client.base_url, _save)
+
+    def send(iso: str, upload: Callable[[], object]) -> bool:
+        """Upload one row, waiting when the server asks. False when sync was disconnected meanwhile."""
+        for attempt in range(MAX_RATE_LIMIT_WAITS + 1):
+            try:
+                upload()
+                return True
+            except TragsRateLimitError as exc:
+                if attempt == MAX_RATE_LIMIT_WAITS:
+                    raise
+                save_progress(first_fail_iso or iso)
+                if on_wait is not None:
+                    on_wait(exc.retry_after, sent_live + sent_tombstones, len(candidates))
+                time.sleep(exc.retry_after)
+                if not remote_is_configured(poppy_dir):
+                    return False
+        return True
+
     for iso, kind, payload in candidates:
+        # Whether this row has a say in the watermark.
+        marks = kind == "live" and payload.id not in catching_up  # type: ignore[attr-defined]
         if dry_run:
             if kind == "live":
                 sent_live += 1
             else:
                 sent_tombstones += 1
-            if kind == "live" and not watermark_locked:
+            if marks and not watermark_locked:
                 new_watermark = advanced(new_watermark, iso)
             continue
 
@@ -459,22 +535,32 @@ def push(
             # three.
             try:
                 payload = _fresh_row_to_push(engine, payload)
+                # Read again, like the row: a project left out during a long push
+                # stops here, and not at the next sync.
+                choice = sync_choice.read(poppy_dir)
             except Exception as exc:
                 # sqlite3.Error, or SQLCipher's own Error class on an encrypted
                 # store — a different hierarchy, hence not a typed except. Nothing
                 # in this call touches the network.
                 errors += 1
-                watermark_locked = True
+                catch_up_done = False
+                if marks:
+                    watermark_locked = True
                 last_soft_error = f"local read failed: {exc}"
-                if first_fail_iso is None:
+                if marks and first_fail_iso is None:
                     first_fail_iso = iso
                 continue
+            if payload is not None and not choice.may_upload(payload.project, client.base_url):  # type: ignore[attr-defined]
+                # Including the project again makes it owe a full pass, so the
+                # watermark can move on without this row.
+                payload = None
+                catch_up_done = False
             if payload is None:
-                # Deleted since the candidate scan. Not an error and not a
+                # Deleted or left out since the candidate scan. Not an error and not a
                 # failure: nothing to send, and the watermark moves on exactly
                 # as it would have.
                 skipped += 1
-                if not watermark_locked:
+                if marks and not watermark_locked:
                     new_watermark = advanced(new_watermark, iso)
                 continue
 
@@ -487,11 +573,17 @@ def push(
             # so there is nothing to freeze.
             try:
                 current = tombstones.get(payload.memory.id)
+                choice = sync_choice.read(poppy_dir)
             except Exception as exc:
                 errors += 1
                 last_soft_error = f"local read failed: {exc}"
                 continue
             if current is None or current.token != payload.token:
+                skipped += 1
+                continue
+            id_only = not choice.may_upload(payload.memory.project, client.base_url)
+            if id_only and payload.superseded_by is not None:
+                # Replaced, not forgotten: an edit, and edits stay here.
                 skipped += 1
                 continue
 
@@ -501,10 +593,26 @@ def push(
                 # Always sent, even as null: its presence tells the server that
                 # this version marks its restores, so anything else is an edit.
                 restored_at = utc_iso(tombstones.restored_at(payload.id))
-                client.upsert({**memory_to_wire(payload), "restored_at": restored_at})  # type: ignore[arg-type]
+                row = {**memory_to_wire(payload), "restored_at": restored_at}  # type: ignore[arg-type]
+                if not send(iso, lambda row=row: client.upsert(row)):
+                    catch_up_done = False
+                    watermark_locked = True
+                    first_fail_iso = first_fail_iso or iso
+                    break
                 sent_live += 1
             else:
-                client.upsert(tombstone_to_wire(payload))  # type: ignore[arg-type]
+                if id_only:
+                    # Forgotten in a left-out project. No text goes along. An id
+                    # the server doesn't have (404) is as good as deleted.
+                    sent = send(iso, lambda mid=payload.memory.id: client.delete(mid))
+                else:
+                    row = tombstone_to_wire(payload)  # type: ignore[arg-type]
+                    sent = send(iso, lambda row=row: client.upsert(row))
+                if not sent:
+                    catch_up_done = False
+                    watermark_locked = True
+                    first_fail_iso = first_fail_iso or iso
+                    break
                 sent_tombstones += 1
                 accepted_tombstones.append(payload)  # type: ignore[arg-type]
             accepted_ids.add(payload.id if kind == "live" else payload.memory.id)
@@ -515,10 +623,10 @@ def push(
             # per pending item; re-raised below after state is persisted so the
             # caller can surface it and stop retrying.
             errors += 1
-            if kind == "live":
+            if marks:
                 watermark_locked = True
             auth_exc = exc
-            if kind == "live" and first_fail_iso is None:
+            if marks and first_fail_iso is None:
                 first_fail_iso = iso
             break
         except TragsQuotaError as exc:
@@ -528,11 +636,11 @@ def push(
             # this push. Re-raised below so the caller shows the upgrade prompt
             # once; the frozen watermark retries the deferred creates next push.
             errors += 1
-            if kind == "live":
+            if marks:
                 watermark_locked = True
             quota_exc = exc
             consecutive_transport = 0  # a 402 is a response, not a transport fault
-            if kind == "live" and first_fail_iso is None:
+            if marks and first_fail_iso is None:
                 first_fail_iso = iso
             continue
         except TragsResponseError as exc:
@@ -542,14 +650,14 @@ def push(
             # A host that answers every request with a non-JSON page is as useless as
             # a dead one, so this counts toward the circuit breaker.
             errors += 1
-            if kind == "live":
+            if marks:
                 watermark_locked = True
             last_soft_error = str(exc)
             transport_exc = exc
             transport_failed = True
             unknown_outcome = True
             consecutive_transport += 1
-            if kind == "live" and first_fail_iso is None:
+            if marks and first_fail_iso is None:
                 first_fail_iso = iso
             if consecutive_transport >= MAX_CONSECUTIVE_TRANSPORT_FAILURES:
                 break
@@ -562,10 +670,10 @@ def push(
             # cannot succeed. Live rows keep retrying on every status.
             if kind == "tomb" and exc.status_code in (400, 422):
                 rejected_tombstones.append(payload)
-            if kind == "live":
+            if marks:
                 watermark_locked = True
             last_soft_error = str(exc)
-            if kind == "live" and first_fail_iso is None:
+            if marks and first_fail_iso is None:
                 first_fail_iso = iso
             if not isinstance(exc, TragsTransportError):
                 consecutive_transport = 0  # a server response, not a transport fault
@@ -592,7 +700,7 @@ def push(
             # transport failure is flagged so the caller can retry it even when a
             # quota was also seen.
             errors += 1
-            if kind == "live":
+            if marks:
                 watermark_locked = True
             last_soft_error = str(exc)
             transport_exc = exc
@@ -600,13 +708,13 @@ def push(
             # Unrecognised, so it cannot prove the request did not land either.
             unknown_outcome = True
             consecutive_transport += 1
-            if kind == "live" and first_fail_iso is None:
+            if marks and first_fail_iso is None:
                 first_fail_iso = iso
             if consecutive_transport >= MAX_CONSECUTIVE_TRANSPORT_FAILURES:
                 break
             continue
 
-        if kind == "live" and not carries_watermark(iso):
+        if marks and not carries_watermark(iso):
             # Sent, and it will be sent AGAIN on every push until the clock reaches
             # it — or for ever, if the stamp is not a time at all. Real work for the
             # server, none for this device: the watermark is this device's whole
@@ -614,7 +722,7 @@ def push(
             # the cumulative total rather than drifting it upward on an idle store,
             # and counted once, later, if the clock ever catches up.
             resent += 1
-        if kind == "live" and not watermark_locked:
+        if marks and not watermark_locked:
             new_watermark = advanced(new_watermark, iso)
 
     if first_fail_iso is not None:
@@ -629,10 +737,7 @@ def push(
         # Restricted to candidates that may carry the mark at all, for the same
         # reason the advance checks it: a future-dated or unparseable candidate
         # below the failure would otherwise freeze the watermark in 2030.
-        below = [
-            c_iso for c_iso, kind, _ in candidates if kind == "live" and c_iso < stop_iso and carries_watermark(c_iso)
-        ]
-        new_watermark = max(below) if below else watermark
+        new_watermark = below(stop_iso)
 
     # Nothing above the watermark, nothing to announce: this push has not spoken
     # to the server at all, and without a probe it reports `0 live, 0 tombstones,
@@ -708,6 +813,10 @@ def push(
                 # together with the marker, so the failed row is above it and
                 # retries in the ordinary way — no second full pass needed.
                 r.repush_done_for = repush_stamp
+            if catch_up_done and errors == 0 and choice.answered(client.base_url):
+                for key, token in owed.items():
+                    if r.owed_push.get(key) == token:
+                        del r.owed_push[key]
             r.pushed_count += sent_live + sent_tombstones - resent
             r.last_synced_at = datetime.now(timezone.utc).isoformat()
             if probe_error is not None:
@@ -798,6 +907,7 @@ def push(
         skipped=skipped,
         errors=errors,
         rejected=rejected,
+        needs_answer=not choice.answered(client.base_url),
     )
 
 
@@ -1059,9 +1169,14 @@ def pull(
     locally-newer state (last-writer-wins). Incoming rows are sorted
     ``updated_at`` ASC so the watermark advances contiguously; a parse error
     on any row freezes the watermark so unparsed rows get retried later.
+
+    A left-out project is skipped in this direction too, or deleting it from
+    Trags would also delete it here.
     """
     remote = get_remote(state, client.base_url)
     watermark = remote.last_pulled_at
+    left_out = sync_choice.read(poppy_dir).left_out_keys()
+    owed = {key: token for key, token in remote.owed_pull.items() if key == "*" or key not in left_out}
     # Error-slot generations this cycle started with (see push for the rationale).
     gens_at_start = dict(remote.error_gens)
 
@@ -1088,7 +1203,9 @@ def pull(
     # raw traceback.
     candidates: list[tuple[str, dict, object]] = []
     try:
-        for row in client.iter_all_since(watermark):
+        # Everything, when a project has to catch up. What it doesn't concern and
+        # the watermark has passed is dropped again in the loop below.
+        for row in client.iter_all_since(None if owed else watermark):
             iso = row.get("updated_at")
             try:
                 incoming = wire_to_memory(row)
@@ -1134,6 +1251,11 @@ def pull(
 
     candidates.sort(key=lambda c: c[0])
 
+    # Taken off this remote by `poppy sync leave-out`, and not seen back since.
+    removed_here = tombstones.removals(client.base_url)
+    settled_removals: set[str] = set()
+    put_back_projects: set[str] = set()
+
     for iso, row, incoming in candidates:
         # ONE gate per row, around the WHOLE read-decide-write sequence. Every
         # test below reads local state that another process can change: a
@@ -1144,6 +1266,37 @@ def pull(
         # it is a decision.
         gate = nullcontext() if dry_run else write_gate(poppy_dir)
         with gate:
+            # Where the memory is filed here counts as well as what the row says:
+            # it can have been moved to a left-out project on this machine.
+            local = engine.get(incoming.id)
+            # Read again for each row: `leave-out` can have removed the project
+            # from the remote since this pull began, and that must not reach here.
+            left_out = sync_choice.read(poppy_dir).left_out_keys()
+            keys = {sync_choice.project_key(m.project) for m in (incoming, local) if m is not None}
+            if keys & left_out:
+                # Known to be there, so forgetting it here still reaches the server.
+                known_ids.add(incoming.id)
+                if not watermark_locked:
+                    new_watermark = latest_iso(new_watermark, iso)
+                continue
+            if owed and watermark and iso < utc_iso(watermark) and "*" not in owed and not keys & owed.keys():
+                continue
+            if incoming.id in removed_here:
+                settled_removals.add(incoming.id)
+                deleted_at = deletion_time(row) if is_tombstone(row) else None
+                if deleted_at is not None and row.get("superseded_by") is None and local is not None:
+                    # The remote calls it forgotten only because its project was
+                    # left out here. It is included again, so it goes back up. The
+                    # restore must be later than the remote's own clock.
+                    put_back_projects.add(sync_choice.project_key(local.project))
+                    if not dry_run:
+                        tombstones.note_restore(
+                            incoming.id, max(datetime.now(timezone.utc), deleted_at + timedelta(microseconds=1))
+                        )
+                    known_ids.add(incoming.id)
+                    if not watermark_locked:
+                        new_watermark = latest_iso(new_watermark, iso)
+                    continue
             outcome = _apply_pulled_row(
                 engine,
                 tombstones,
@@ -1179,8 +1332,16 @@ def pull(
         tombstones.note_remote_memories(known_ids, client.base_url)
         tombstones.mark_sent(seen_deletions, client.base_url)
 
+        put_back = {key: uuid.uuid4().hex for key in put_back_projects}
+
         def _persist(r: RemoteState) -> None:
             r.last_pulled_at = new_watermark
+            # They are older than the push watermark.
+            r.owed_push.update(put_back)
+            if errors == 0:
+                for key, token in owed.items():
+                    if r.owed_pull.get(key) == token:
+                        del r.owed_pull[key]
             for mid in known_ids:
                 r.pulled_live_versions.pop(mid, None)
             r.pulled_live_versions.update(live_versions)
@@ -1204,6 +1365,8 @@ def pull(
                         r.error_gens.pop(kind, None)
 
         mutate_remote(poppy_dir, client.base_url, _persist)
+        tombstones.clear_removals(settled_removals, client.base_url)
+        remote.owed_push.update(put_back)
         # Callers may reuse their state object for a following push. Publish the
         # evidence only after its durable save; a failed save can only cost retries.
         for mid in known_ids:
@@ -1235,6 +1398,7 @@ def sync(
     client: TragsClient,
     poppy_dir: Path,
     dry_run: bool = False,
+    on_wait: Callable[[float, int, int], None] | None = None,
 ) -> SyncResult:
     """Pull-then-push, so incoming deletions apply before uploading local writes."""
     state = load(poppy_dir)
@@ -1262,6 +1426,7 @@ def sync(
             tombstone_preview=pull_res.tombstone_preview,
             known_ids_preview=pull_res.known_ids,
             live_versions_preview=pull_res.live_versions,
+            on_wait=on_wait,
         )
     except (TragsTransportError, TragsResponseError) as exc:
         # The pull that just ran applied rows to the local store and the push

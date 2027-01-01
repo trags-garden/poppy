@@ -104,6 +104,13 @@ class RemoteState:
     # with the pull watermark so a restart retains the same evidence.
     pulled_live_versions: dict[str, str] = field(default_factory=dict)
 
+    # Projects that were left out of sync and are included again, by project key
+    # ("*" is every project). The watermarks moved on without them, so each owes
+    # one pass that ignores the watermark. The value is a token, so a sync only
+    # settles the debt it saw when it started.
+    owed_push: dict[str, str] = field(default_factory=dict)
+    owed_pull: dict[str, str] = field(default_factory=dict)
+
     # -- Back-compat read helpers (single-slot callers/tests) ---------------
     @property
     def last_error(self) -> str | None:
@@ -224,6 +231,8 @@ def _merge_remote(a: RemoteState, b: RemoteState) -> RemoteState:
         # merge claiming the newer generation would retire the recovery pass while
         # carrying the very value that pass exists to distrust.
         push_watermark_v=min(a.push_watermark_v, b.push_watermark_v),
+        owed_push={**a.owed_push, **b.owed_push},
+        owed_pull={**a.owed_pull, **b.owed_pull},
         # Keep only agreed sightings: absence may mean the other record learned
         # of a deletion. Dropping ambiguous evidence only costs a retry.
         pulled_live_versions={

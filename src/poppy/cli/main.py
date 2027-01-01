@@ -11,6 +11,16 @@ import click
 from click.core import ParameterSource
 
 from poppy import __version__, telemetry, update_check
+from poppy.cli.sync_choice import COMMANDS as SYNC_CHOICE_COMMANDS
+from poppy.cli.sync_choice import (
+    choice_options,
+    decide,
+    left_out_keys,
+    offer_newly_left_out,
+    print_wait,
+    start_sync,
+    waiting_note,
+)
 from poppy.config import (
     CONSOLIDATE_KEY,
     STORED_KEYS,
@@ -855,6 +865,9 @@ def config_set(key: str, value: str):
                 _note_dropped_model_key(poppy_dir)
     if key in STORED_KEYS:
         _report_stored_key(STORED_KEYS[key], poppy_dir, cleared=value == "")
+        if key == "trags-api-key" and value:
+            if note := waiting_note(poppy_dir, load_config(poppy_dir).trags_api_url):
+                click.echo(note)
         return
     shown = entry.display(parsed) if entry.display is not None else value
     click.echo(f"Set {key} = {shown}")
@@ -2486,16 +2499,31 @@ def setup_claude_desktop(print_instructions: bool, print_import_prompt: bool):
     default=None,
     help="Override trags-api-url (defaults to the configured value or https://api.trags.ai).",
 )
-def setup_trags(api_url: str | None):
-    """One-command device-code onboarding for Trags sync.
+@choice_options
+def setup_trags(api_url: str | None, everything: bool, leave_out: tuple[str, ...], leave_out_no_project: bool):
+    """Connect this machine to Trags and choose what to sync.
 
-    Opens your browser to authorize this machine, then writes the returned
-    API key to ~/.poppy/config.json. After this you can run `poppy sync run`.
+    Asks which projects to sync, opens your browser to authorize this machine,
+    saves the key, and starts the first sync. Without a terminal, pass --all or
+    --leave-out NAME.
     """
-    from poppy.setup.trags import run_device_code_flow
+    from poppy.setup.trags import run_device_code_flow, server_url
 
-    run_device_code_flow(api_url)
+    poppy_dir = _get_poppy_dir()
+    answer, rows = decide(
+        poppy_dir,
+        server_url(poppy_dir, api_url),
+        everything=everything,
+        leave_out=leave_out,
+        leave_out_no_project=leave_out_no_project,
+        command="poppy setup trags",
+        keep_answer=True,
+    )
+    before = left_out_keys(poppy_dir)
+    run_device_code_flow(api_url, choice=answer)
     _record_agent_setup("trags")
+    offer_newly_left_out(poppy_dir, before, answer)
+    start_sync(poppy_dir, answer, rows)
 
 
 from poppy.cli.hooks import hook as _hook_group  # noqa: E402
@@ -2589,6 +2617,10 @@ def import_hermes_memories_cmd(dry_run: bool, memories_dir: Path | None):
 @cli.group("sync")
 def sync_group():
     """Sync memories to/from a Trags instance."""
+
+
+for _command in SYNC_CHOICE_COMMANDS:
+    sync_group.add_command(_command)
 
 
 def _sync_client():
@@ -2700,6 +2732,13 @@ def _print_push(res) -> None:
     )
 
 
+def _fail_if_uploads_wait(res, url: str) -> None:
+    """Exit non-zero when nothing could be uploaded because nobody has chosen what to sync."""
+    if res.needs_answer:
+        click.echo(waiting_note(_get_poppy_dir(), url), err=True)
+        raise click.exceptions.Exit(1)
+
+
 def _print_pull(res) -> None:
     click.echo(
         f"  pull: {res.applied_live} live, {res.applied_tombstones} tombstones, "
@@ -2730,10 +2769,12 @@ def sync_push(dry_run: bool):
                 state=state,
                 poppy_dir=_get_poppy_dir(),
                 dry_run=dry_run,
+                on_wait=print_wait,
             )
         _print_push(res)
         if not dry_run:
             _fail_if_unresolved_error(url)
+        _fail_if_uploads_wait(res, url)
     except TragsQuotaError as exc:
         _abort_on_quota_error(exc)
     except TragsAuthError as exc:
@@ -2775,6 +2816,7 @@ def sync_status():
     """Show watermarks and last-sync time."""
     from poppy.config import load_config, resolve_trags_api_key, trags_api_key_location
     from poppy.sync import remote_state_for
+    from poppy.sync.choice import read as read_sync_choice
 
     cfg = load_config(_get_poppy_dir())
     if not resolve_trags_api_key(cfg):
@@ -2799,6 +2841,13 @@ def sync_status():
     click.echo(f"  last synced at:  {rs.last_synced_at or 'not yet'}")
     click.echo(f"  pushed (total):  {rs.pushed_count}")
     click.echo(f"  pulled (total):  {rs.pulled_count}")
+    if note := waiting_note(cfg.poppy_dir, cfg.trags_api_url):
+        click.echo(f"  projects:        {note}")
+    else:
+        left_out = read_sync_choice(cfg.poppy_dir).left_out_labels()
+        click.echo(
+            f"  projects:        {'all but ' + ', '.join(left_out) if left_out else 'all'}  (`poppy sync projects`)"
+        )
     # One line per outstanding origin — a push failure and a pull failure can
     # both be unresolved at once.
     for kind, message in rs.errors.items():
@@ -2822,11 +2871,13 @@ def sync_run(dry_run: bool):
                 client=client,
                 poppy_dir=_get_poppy_dir(),
                 dry_run=dry_run,
+                on_wait=print_wait,
             )
         _print_pull(res.pull)
         _print_push(res.push)
         if not dry_run:
             _fail_if_unresolved_error(url)
+        _fail_if_uploads_wait(res.push, url)
     except TragsQuotaError as exc:
         _abort_on_quota_error(exc)
     except TragsAuthError as exc:

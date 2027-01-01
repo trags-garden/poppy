@@ -476,7 +476,11 @@ wait, and `poppy doctor` reports missing or outdated embeddings.
 | `poppy setup pi` | | Install Poppy into Pi (MCP via pi-mcp-adapter + AGENTS.md primer in `$PI_CODING_AGENT_DIR`; defaults to `~/.pi/agent`). |
 | `poppy setup goose` | | Install Poppy into Goose (MCP extension + .goosehints primer). |
 | `poppy setup hermes-agent` | `--project`, `--yes` | Install Poppy as a Hermes Agent memory provider plugin with SOUL.md guidance, and ask whether to save memories when a chat ends. |
-| `poppy setup trags` | `--api-url` | One-command device-code onboarding for Trags sync. |
+| `poppy setup trags` | `--all`, `--leave-out NAME`, `--leave-out-no-project`, `--api-url` | Choose what to sync, connect this machine to Trags, and start the first sync. |
+| `poppy sync choose` | `--all`, `--leave-out NAME`, `--leave-out-no-project` | Ask the setup question again, without connecting again. |
+| `poppy sync projects` | | List projects, how many memories each has, and whether they sync. |
+| `poppy sync leave-out` | `--project`, `--no-project`, `--remove-from-trags` | Keep a project on this machine only (the one you are in by default). |
+| `poppy sync include` | `--project`, `--no-project` | Sync a left-out project again. |
 | `poppy sync push` | `--dry-run` | Send local memories + tombstones to Trags. |
 | `poppy sync pull` | `--dry-run` | Apply Trags rows newer than the last pull watermark. |
 | `poppy sync run` | `--dry-run` | Pull then push, full bidirectional sync. |
@@ -646,16 +650,44 @@ If you want your memories searchable across machines and inside the Trags
 web app, run `poppy setup trags` to onboard. Sync is opt-in and additive;
 your local store remains the source of truth.
 
-`poppy setup trags` opens a browser page and shows a one-time code, including
+Setup first shows your projects and asks what to sync. Press Enter for
+everything, or type the numbers of the projects to leave out. New projects sync
+too, unless you leave them out. Nothing is uploaded before you answer, also when
+you set the key by hand or through `POPPY_TRAGS_API_KEY`; in that case, answer
+with `poppy sync choose`. Without a terminal, pass `--all` or `--leave-out NAME`.
+If this machine already synced before the question existed, everything keeps
+syncing.
+
+Then `poppy setup trags` opens a browser page and shows a one-time code, including
 how long it is valid. If it expires while you are in a terminal, Poppy offers a
 fresh code, for up to three codes in total. In a non-interactive session, run
 `poppy setup trags` again for a fresh code.
+
+To change your mind later, run `poppy sync leave-out` or `poppy sync include` in
+the project, and `poppy sync projects` to see the list. For a left-out project:
+
+- New memories and edits stay on this machine, and changes on Trags don't come in.
+- Poppy offers to remove what this machine already synced from Trags
+  (`--remove-from-trags` without a terminal). This machine keeps its copies. Your
+  other synced machines lose theirs, which stay in Trash for 7 days, and Trags
+  wipes the text after 7 days. If you say no, it stays on Trags.
+- Forgetting a memory that Trags already has still deletes it there. Poppy sends
+  only its id, without the text.
+- Each machine has its own list. Another machine that still syncs the project
+  keeps sending its own memories to Trags, so leave it out there too.
+- Including it again sends and fetches everything that was missed, and puts back
+  what you removed from Trags. What was forgotten on Trags or another machine in
+  the meantime moves to Trash here.
+
+Poppy 0.4.1 and older don't know this list. If you go back to one of them, it
+forgets the list and uploads every project.
 
 Once your Trags key is set up, by default each local change (a new memory, an
 edit, a forget, a restore) starts a background sync: Poppy pulls changes from
 Trags, then pushes yours. `poppy sync run` does the same by hand. A push sends
 the memories that changed since the last push, and an upload that fails is
-tried again on the next push. When two devices edit the same memory, the newer
+tried again on the next push. Trags accepts 120 changes a minute, so a large
+first sync pauses and continues by itself. When two devices edit the same memory, the newer
 edit wins.
 
 Forgetting is different: it wins over an edit, even a newer one. If you forget a
@@ -683,7 +715,7 @@ Poppy then keeps a small record, without the memory's content, so a pull does
 not bring the memory back. A deletion goes to Trags only when
 Trags is known to hold that memory, because this machine uploaded it or a pull
 saw it there, so a memory that never left your machine does not reach the
-server just because you deleted it. A deletion carries the whole memory, which
+server just because you deleted it. Outside left-out projects, a deletion carries the whole memory, which
 lets another device restore it from its own Trash.
 
 Trags wipes the text of a forgotten memory 7 days after the forget reaches it,
@@ -698,7 +730,7 @@ Three limits apply:
   then stays local and the copy on Trags remains. Pulls only fetch rows changed
   since the previous pull, so a later pull may not catch it.
 - A deletion sends this machine's copy of the memory, including edits that
-  were never pushed.
+  were never pushed. In a left-out project it sends only the id.
 - If sync was already set up when you upgraded to the release that added this
   check, every memory that existed then counts as already on Trags, and
   deleting one sends it even if it never got there. The full guarantee covers
