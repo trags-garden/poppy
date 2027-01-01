@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `POPPY_CONSOLIDATE=1` no longer turns capture on when there is no tool or model that may read the chat.
 - `consolidate-api-key` is stored in the OS keychain, like the Trags key. A key already in `config.json` is moved there. A key belongs to one address and is never sent to another; one saved without an address has to be given again, and `poppy config set consolidate-api-key` now needs `consolidate-base-url` to be set first. Neither can be changed while `POPPY_CONSOLIDATE_BASE_URL` is set, because the variable would win.
 - `consolidate-base-url` must be an http or https address without a username or password in it.
+- The help text and warnings of `poppy ui --allow-remote` now say that anyone who can reach the port can read every memory, not only edit and delete them.
 - `poppy setup cursor` and `poppy setup codex` now ask for capture consent, as `poppy setup claude-code` does.
 - When a conflict check on a memory you save has no tool or model it may use, the memory is saved and Poppy says the check was skipped.
 - `poppy setup trags` starts the first sync itself.
