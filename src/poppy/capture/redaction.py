@@ -8,13 +8,17 @@ server-readable form unless credentials are redacted before storage.
 
 This deny-list pass masks a handful of high-signal, low-false-positive token
 shapes in place and always keeps the memory (masking a token loses far less
-than dropping a whole lesson). It is applied once, early, at candidate construction
-(`capture.orchestrator.build_capture_memories`) — the single earliest seam — so a raw secret
-never becomes a Memory and every downstream content consumer (the reconciler/store
-and sync) sees only the masked content.
-That construction seam is shared by all three capture paths (mid-session,
-SessionEnd, PostCompact). Patterns are anchored and precompiled to keep the
-per-capture cost negligible.
+than dropping a whole lesson). It is applied at two points, which every capture
+path shares:
+
+* to the chat text, before it goes into the extraction prompt. Each turn is masked
+  before it is shortened, and ``consolidation.extraction_prompt`` masks the joined
+  text again, for a secret that spans two turns;
+* to each extracted item, at candidate construction
+  (`capture.orchestrator.build_capture_memories`), so every downstream content
+  consumer (the reconciler/store and sync) sees only the masked content.
+
+Patterns are anchored and precompiled to keep the per-capture cost negligible.
 
 Patterns: AWS access-key ids, OpenAI ``sk-`` keys, GitHub tokens,
 PEM private-key blocks, credentials in connection-string URLs, and bearer tokens.
@@ -24,7 +28,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -86,6 +90,23 @@ _PATTERNS: tuple[PatternReplacement, ...] = (
     ),
 )
 
+# A private key that lost one of its markers, because it was pasted over two messages
+# or an earlier capture already read the other half. Only lines that look like key
+# material next to the marker that is left are masked, so prose around it stays.
+# shortcut: in a key pasted over three or more messages, a middle part has no marker
+# and is not recognized. Look across messages if that turns out to happen.
+_KEY_LINE = r"[A-Za-z0-9+/=]{16,}+(?:\s|\\n)*+"
+_KEY_FRAGMENTS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----(?:\s|\\n)*+(?:[A-Za-z-]+: [^\n]*\n\s*)*"
+        rf"(?:{_KEY_LINE})+(?:[A-Za-z0-9+/=]{{1,15}}\s*\Z)?"
+    ),
+    re.compile(
+        rf"(?<![A-Za-z0-9+/=])(?:{_KEY_LINE})+(?:[A-Za-z0-9+/=]{{1,15}}(?:\s|\\n)*)?"
+        r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
+    ),
+)
+
 
 def valid_env_var_name(name: str) -> bool:
     """Return whether ``name`` is a portable shell-style environment name."""
@@ -133,13 +154,15 @@ def redact_secrets(text: str, extra_patterns: Sequence[PatternReplacement] = ())
     """Mask deny-listed secret token shapes in ``text``, keeping everything else.
 
     Never raises and never drops content: an input with no secrets is returned
-    unchanged (same object). Applied to captured memory content before it is
-    written.
+    unchanged (same object).
     """
     if not text:
         return text
     for pattern, replacement in _PATTERNS:
         text = pattern.sub(replacement, text)
+    if "PRIVATE KEY-----" in text:
+        for pattern in _KEY_FRAGMENTS:
+            text = pattern.sub(MASK, text)
     # Only caller-supplied substitutions are isolated, so one bad pattern
     # cannot block the rest; the built-ins above stay exactly as infallible
     # as before custom redaction existed.
@@ -149,3 +172,9 @@ def redact_secrets(text: str, extra_patterns: Sequence[PatternReplacement] = ())
         except Exception:
             continue
     return text
+
+
+def redactor(config: PoppyConfig) -> Callable[[str], str]:
+    """``redact_secrets`` with the built-in patterns and the ones set in ``config``."""
+    patterns, _issues = load_custom_redaction(config)
+    return lambda text: redact_secrets(text, patterns)

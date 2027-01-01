@@ -356,12 +356,13 @@ reminder that capture is off for the project.
 
 ### Secret redaction
 
-An extraction model can copy a credential out of your transcript into a
-memory ("the staging DB is `postgres://admin:hunter2@db`"). Before a
-captured candidate becomes a memory, Poppy masks secret-shaped tokens in
-place with `[REDACTED]`. This runs at the earliest seam shared by all
-three capture paths (mid-session, session end, post-compact), so the raw
-value never reaches the store, the capture journal, or Trags sync.
+Automatic capture masks secret-shaped tokens in place with `[REDACTED]`. It
+does so at two points, in every capture path (mid-session, session end,
+compaction, and the end of a Hermes chat):
+
+1. **In the chat text, before it is sent to the model that reads it.**
+2. **In each memory that model returns, before it is saved.** The raw value
+   never reaches the store, the capture journal, or Trags sync.
 
 Masked today: private-key blocks (`-----BEGIN ... PRIVATE KEY-----`),
 passwords in connection-string URLs, `Bearer` tokens, AWS access key ids
@@ -383,7 +384,7 @@ poppy redaction remove "company-specific-secret"
 poppy redaction remove --env INTERNAL_API_TOKEN
 ```
 
-Literal entries are case-sensitive and match anywhere in captured content.
+Literal entries are case-sensitive and match anywhere in the chat text and in captured memories.
 Environment-variable entries look up the variable's current value when Poppy
 redacts a capture; `poppy redaction list` shows only the variable name, never
 its value. Configured literals are secrets themselves, so `list` hides their

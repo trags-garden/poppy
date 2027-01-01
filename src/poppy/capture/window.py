@@ -18,6 +18,7 @@ desync the watermark.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -47,6 +48,7 @@ def read_window(
     watermark: int = 0,
     per_message_chars: int = DEFAULT_PER_MESSAGE_CHARS,
     min_chars: int = MIN_TURN_CHARS,
+    redact: Callable[[str], str] | None = None,
 ) -> Window:
     """The capture window ``(watermark, now]`` over the transcript's turns.
 
@@ -58,7 +60,7 @@ def read_window(
     # Adapter dispatch uses the transcript's record shape: Codex has a leading
     # session_meta row, while Claude Code uses top-level user/assistant rows.
     # This supports CODEX_HOME overrides without guessing from directory names.
-    turns = read_transcript_turns(path, per_message_chars=per_message_chars, min_chars=min_chars)
+    turns = read_transcript_turns(path, per_message_chars=per_message_chars, min_chars=min_chars, redact=redact)
     total = len(turns)
     start = max(0, watermark)
     if start >= total:
