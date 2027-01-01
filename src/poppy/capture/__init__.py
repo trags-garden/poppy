@@ -6,6 +6,8 @@ consent and default-on precedence, and automatic candidate reconciliation.
 Each module here is a small, independently testable unit that the capture
 orchestration composes:
 
+* ``backend``     — which app a chat came from and where its text may go: the
+  app's own tool, or a model the user chose.
 * ``reconciler``  — dedup-on-capture: ADD / SUPERSEDE / SKIP before ingest
   (the automatic reconciliation rule).
 * ``window``      — incremental transcript window over ``(watermark, now]``

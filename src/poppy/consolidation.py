@@ -1,21 +1,20 @@
 """End-of-session consolidation: read transcript → LLM extracts durable memories.
 
-Two backends, tried in order:
+Two backends, tried in order. ``poppy.capture.backend`` decides which of them
+this conversation may go to, and nothing is sent when neither is available:
 
-1. **Host CLI subprocess** (default, zero-config): shells out to the same
-   coding-agent CLI that ran the session: `claude -p` for Claude Code,
-   `cursor-agent -p` for Cursor, `codex exec` for Codex, or `gemini -p` for Gemini CLI. Uses the user's
+1. **The app's own tool**: shells out to the command line tool of the app that
+   ran the session: `claude -p` for Claude Code, `cursor-agent -p` for Cursor,
+   `codex exec` for Codex, or `gemini -p` for Gemini CLI. Uses the user's
    existing login. No API key needed; cost lands on their existing
-   subscription.
+   subscription. Another app's tool is never used in its place.
 
-2. **OpenAI-compatible HTTP** (fallback): pulls model + base URL + api_key
-   from ~/.poppy/config.json (preferred) or POPPY_CONSOLIDATE_* env vars
-   (override). Useful when the user prefers a specific cheap model
-   (Ollama Cloud kimi-k2.6, glm-5.1, etc.) or runs somewhere without
-   a host CLI on PATH.
+2. **A model the user chose** (OpenAI-compatible HTTP): used when the app's own
+   tool is missing or fails, and only once the user has set both a model and an
+   address with `poppy autocapture model` or POPPY_CONSOLIDATE_* env vars.
 
 Either way, nothing runs until the user records a one-time consent
-(`poppy autocapture on --global`, or the prompt during `poppy setup claude-code`).
+(`poppy autocapture on --global`, or the prompt during `poppy setup`).
 The full consent and default-on precedence lives in ``poppy.capture.policy``;
 ``POPPY_CONSOLIDATE`` remains an explicit on/off override.
 """
@@ -24,7 +23,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import socket
 import subprocess
 import sys
@@ -37,7 +35,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from poppy.capture import health
+from poppy.capture import backend, health
 from poppy.capture.cadence import soft_cap_reached
 from poppy.capture.lock import (
     CONTENDED_POLL_S,
@@ -56,7 +54,7 @@ from poppy.errors import PoppyError
 from poppy.models import WRITABLE_MEMORY_TYPES, Filters
 from poppy.project import project_from_cwd
 from poppy.runtime import get_engine, get_poppy_dir
-from poppy.sources import source_from_capture_host, source_from_host_cli
+from poppy.sources import source_from_capture_host
 
 _WRITABLE_TYPES_PROMPT = ", ".join(json.dumps(memory_type) for memory_type in WRITABLE_MEMORY_TYPES)
 
@@ -93,17 +91,20 @@ Transcript:
 """
 
 
-def is_enabled(cfg: PoppyConfig | None = None, *, project: str | None = None) -> bool:
+def is_enabled(
+    cfg: PoppyConfig | None = None, *, project: str | None = None, app: str | None = backend.ANY_APP
+) -> bool:
     """Whether auto-capture should run, per the ConsolidationPolicy.
 
-    Delegates to ``capture.policy``: default-on once consent is recorded and a
-    free host-CLI backend is present; inert until consent; never auto-spends on a
-    remote-only backend. ``POPPY_CONSOLIDATE`` remains an explicit on/off override.
-    ``project`` (when given) is checked against the per-project deny-list
-    so capture stays off for a repo the developer disabled.
+    Delegates to ``capture.policy``: default-on once consent is recorded and the
+    chat has somewhere it may go; inert until consent. ``POPPY_CONSOLIDATE``
+    remains an explicit on/off override. ``project`` (when given) is checked
+    against the per-project deny-list so capture stays off for a repo the
+    developer disabled. ``app`` is the app the chat came from, None when it could
+    not be identified.
     """
     cfg = cfg if cfg is not None else load_config(get_poppy_dir())
-    return is_capture_enabled(cfg, project=project)
+    return is_capture_enabled(cfg, project=project, app=app)
 
 
 # ---------------------------------------------------------------------------
@@ -132,12 +133,6 @@ def format_transcript(messages: list[dict[str, str]], char_budget: int = 16000) 
 # Backend 1: Host CLI subprocess
 # ---------------------------------------------------------------------------
 
-# Order to try host CLIs in when there is no transcript to identify the host
-# (the conflict verdict, which judges one memory rather than a session). Same
-# four CLIs the transcript-based branch below can pick, so a no-transcript call
-# can never reach a backend a normal capture would not have used.
-HOST_CLI_PREFERENCE = ("claude", "cursor-agent", "codex", "gemini")
-
 # Extraction and dedupe checks are bounded digest work, and this alias keeps
 # following the current cheap model. It is fixed rather than read from
 # consolidate_model, because that setting names a model on the
@@ -151,41 +146,12 @@ HOST_CLI_TIMEOUT_S = 120
 
 
 def detect_host_cli(transcript_path: str | None) -> str | None:
-    """Pick the host coding-agent CLI based on the transcript path.
+    """The command line tool of the app that wrote the transcript, if it is on PATH.
 
-    Without a transcript, fall back to the first CLI on PATH in
-    ``HOST_CLI_PREFERENCE`` order.
-    Returns the executable name if it exists on PATH, else None.
+    None when the app is unknown, its tool is missing, or there is no transcript:
+    another app's tool is never a substitute.
     """
-    if not transcript_path:
-        return next((cli for cli in HOST_CLI_PREFERENCE if shutil.which(cli)), None)
-    transcript_host = detect_transcript_host(Path(transcript_path))
-    if transcript_host == "cursor" and shutil.which("cursor-agent"):
-        return "cursor-agent"
-    if transcript_host == "codex" and shutil.which("codex"):
-        return "codex"
-    if transcript_host == "claude-code" and shutil.which("claude"):
-        return "claude"
-    # Claude Code stores transcripts under ~/.claude/projects/<slug>/
-    if "/.claude/projects/" in transcript_path and shutil.which("claude"):
-        return "claude"
-    # Codex stores transcripts under ~/.codex/...
-    if "/.codex/" in transcript_path and shutil.which("codex"):
-        return "codex"
-    if "/.cursor/" in transcript_path and shutil.which("cursor-agent"):
-        return "cursor-agent"
-    # Gemini CLI stores transcripts under ~/.gemini/...
-    if "/.gemini/" in transcript_path and shutil.which("gemini"):
-        return "gemini"
-    # Last resort — if claude is on PATH, use it.
-    if shutil.which("claude"):
-        return "claude"
-    return None
-
-
-def _capture_source(transcript_path: str) -> str:
-    host = detect_transcript_host(Path(transcript_path))
-    return source_from_capture_host(host, fallback_cli=detect_host_cli(transcript_path))
+    return backend.own_tool(backend.app_from_transcript(transcript_path))
 
 
 def call_host_cli(
@@ -310,8 +276,6 @@ def call_host_cli(
 # ---------------------------------------------------------------------------
 
 
-DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
-
 # A remote call needs a few seconds to be worth starting. Below this the
 # fallback is skipped and said so, rather than started and cut off instantly.
 MIN_FALLBACK_TIMEOUT_S = 2.0
@@ -357,20 +321,7 @@ class OpenAICompatError(PoppyError):
         self.refused = refused
 
 
-def _is_loopback(host: str) -> bool:
-    """Whether a hostname names this machine, judged on the literal form alone.
-
-    A fully qualified name may carry a trailing root dot, and the unspecified
-    addresses reach this machine too. Deliberately no DNS: a lookup here would
-    be a network call on the path that decides whether the network is trusted.
-    """
-    host = host.lower().removesuffix(".")
-    if host in ("localhost", "0.0.0.0", "::", "::1") or host.endswith(".localhost"):
-        return True
-    return host.startswith("127.")
-
-
-def _endpoint(base_url: str | None) -> tuple[str, bool]:
+def _endpoint(base_url: str) -> tuple[str, bool]:
     """The chat-completions URL, and whether it is served from this machine.
 
     A configured URL is user input, and a malformed one makes ``urlsplit``
@@ -379,7 +330,7 @@ def _endpoint(base_url: str | None) -> tuple[str, bool]:
     OpenAI-compatible endpoint and needs no TLS, so only plain http to another
     host is worth warning about.
     """
-    raw = (base_url or DEFAULT_OPENAI_BASE_URL).rstrip("/")
+    raw = base_url.rstrip("/")
     try:
         parsed = urlsplit(raw)
         host = (parsed.hostname or "").lower()
@@ -387,7 +338,7 @@ def _endpoint(base_url: str | None) -> tuple[str, bool]:
         raise OpenAICompatError("configured endpoint is not a valid URL") from exc
     if parsed.scheme not in ("http", "https") or not host:
         raise OpenAICompatError("configured endpoint is not an http or https URL")
-    loopback = _is_loopback(host)
+    loopback = backend.is_loopback(host)
     if parsed.scheme == "http" and not loopback:
         sys.stderr.write(
             f"poppy consolidate: warning, http://{host} is not encrypted, so the API key is sent in clear text\n"
@@ -437,7 +388,7 @@ def _read_bounded(resp: httpx.Response, *, deadline: float) -> bytes:
     return b"".join(chunks)
 
 
-def _reject_if_key_echoed(text: str, api_key: str) -> None:
+def _reject_if_key_echoed(text: str, api_key: str | None) -> None:
     """Discard a whole answer that quotes the configured credential back.
 
     Response text is parsed into stored memories, which sync, and its opening
@@ -446,7 +397,7 @@ def _reject_if_key_echoed(text: str, api_key: str) -> None:
     words would silently corrupt real memories. An endpoint echoing the
     credential is not one to trust the rest of the answer from either.
     """
-    if len(api_key) >= MIN_ECHOED_KEY_LEN and api_key in text:
+    if api_key and len(api_key) >= MIN_ECHOED_KEY_LEN and api_key in text:
         raise OpenAICompatError("response echoed the configured API key and was discarded")
 
 
@@ -454,8 +405,8 @@ def call_openai_compat(
     prompt: str,
     *,
     model: str,
-    base_url: str | None,
-    api_key: str,
+    base_url: str,
+    api_key: str | None,
     max_tokens: int = 800,
     timeout_s: float = HOST_CLI_TIMEOUT_S,
 ) -> str:
@@ -525,7 +476,7 @@ def _request_openai_compat(
     url: str,
     loopback: bool,
     model: str,
-    api_key: str,
+    api_key: str | None,
     max_tokens: int,
     timeout_s: float,
     deadline: float,
@@ -538,7 +489,7 @@ def _request_openai_compat(
             with client.stream(
                 "POST",
                 url,
-                headers={"Authorization": f"Bearer {api_key}"},
+                headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
                 json={
                     "model": model,
                     "messages": [{"role": "user", "content": prompt}],
@@ -649,15 +600,18 @@ def call_llm(
     *,
     transcript_path: str | None,
     cfg: PoppyConfig,
+    app: str | None = None,
     parser: Callable[[str], list[dict]] = parse_json_array,
     host_timeout_s: int = HOST_CLI_TIMEOUT_S,
     record_health: bool = True,
 ) -> list[dict]:
-    """Pick a backend, run it, parse the JSON array.
+    """Send the prompt where this chat may go, and parse the JSON array.
 
-    Tries host CLI first (free, no key). Falls back to OpenAI-compat using
-    config / env. Logs a one-line classification of every empty result so
-    silent zeros are diagnosable. The default parser extracts durable memories;
+    Tries the own tool of the app the chat came from: ``app`` when the caller
+    knows it, else whatever the transcript identifies. When that tool is missing
+    or fails, the model the user chose is next. With neither, nothing is sent.
+    Logs a one-line classification of every empty result so silent zeros are
+    diagnosable. The default parser extracts durable memories;
     callers requesting another response shape can supply their own parser, and
     callers with a small prompt can shorten ``host_timeout_s`` for both backends.
 
@@ -672,7 +626,7 @@ def call_llm(
     hold up every later capture for the session that much longer.
     """
     deadline = time.monotonic() + host_timeout_s
-    cli = detect_host_cli(transcript_path)
+    cli = backend.own_tool(app) if app else detect_host_cli(transcript_path)
     if cli:
         text = call_host_cli(prompt, cli=cli, timeout_s=host_timeout_s, record_health=record_health)
         if text is None:
@@ -693,7 +647,7 @@ def call_llm(
             if empty_array:
                 # An empty array is the host CLI answering "nothing
                 # durable here", not a backend failure. Stop on it, so a capture
-                # window with nothing to keep never re-asks a paid remote model.
+                # window with nothing to keep never re-asks the chosen model.
                 # A non-empty array whose items are unusable is a broken answer,
                 # so it keeps the fallback below.
                 sys.stderr.write(f"poppy consolidate: {cli} returned empty array (nothing durable)\n")
@@ -702,9 +656,8 @@ def call_llm(
             detail = f"len={len(text)}, first 200: {snippet!r}"
             sys.stderr.write(f"poppy consolidate: {cli} output unparseable as JSON array ({detail})\n")
 
-    settings = resolved_consolidate_settings(cfg)
-    model, base_url, api_key = settings.model, settings.base_url, settings.api_key
-    if model and api_key:
+    chosen = backend.chosen_model(cfg)
+    if chosen:
         remaining = deadline - time.monotonic()
         if remaining < MIN_FALLBACK_TIMEOUT_S:
             sys.stderr.write(
@@ -712,7 +665,9 @@ def call_llm(
             )
             return []
         try:
-            text = call_openai_compat(prompt, model=model, base_url=base_url, api_key=api_key, timeout_s=remaining)
+            text = call_openai_compat(
+                prompt, model=chosen.model, base_url=chosen.base_url, api_key=chosen.api_key, timeout_s=remaining
+            )
         except OpenAICompatError as exc:
             # A short budget makes a slow answer look broken, but never causes a
             # refusal. Count those for every caller, or a run of failed verdicts
@@ -738,7 +693,8 @@ def call_llm(
             sys.stderr.write(f"poppy consolidate: openai-compat output yielded 0 items (first 200: {snippet!r})\n")
         return parsed
     elif not cli:
-        sys.stderr.write("poppy consolidate: no host cli detected and no openai-compat fallback configured\n")
+        app = app or backend.app_from_transcript(transcript_path)
+        sys.stderr.write(f"poppy consolidate: nothing sent. {backend.saving_off_text(app, cfg)}\n")
     return []
 
 
@@ -763,7 +719,8 @@ def consolidate_stop_event(payload: dict) -> int:
     """
     cfg = load_config(get_poppy_dir())
     project = project_from_cwd(payload.get("cwd"))
-    if not is_enabled(cfg, project=project):
+    app = backend.app_from_payload(payload)
+    if not is_enabled(cfg, project=project, app=app):
         return 0
 
     session_id = payload.get("session_id")
@@ -800,9 +757,10 @@ def consolidate_stop_event(payload: dict) -> int:
         plan = CapturePlan(
             session_id=session_id,
             prompt=CONSOLIDATION_PROMPT.format(max_items=max_items, transcript=transcript),
-            source_type=_capture_source(transcript_path),
+            source_type=source_from_capture_host(app),
             project=project,
             transcript_path=transcript_path,
+            app=app,
             max_items=max_items,
             # Watermark-after-success rule: advance the watermark only after a successful ingest.
             # Journal the backstop capture so a short session's only capture is
@@ -831,7 +789,8 @@ def consolidate_capture_event(payload: dict) -> int:
     """
     cfg = load_config(get_poppy_dir())
     project = project_from_cwd(payload.get("cwd"))
-    if not is_enabled(cfg, project=project):
+    app = backend.app_from_payload(payload)
+    if not is_enabled(cfg, project=project, app=app):
         return 0
 
     session_id = payload.get("session_id")
@@ -860,9 +819,10 @@ def consolidate_capture_event(payload: dict) -> int:
         plan = CapturePlan(
             session_id=session_id,
             prompt=CONSOLIDATION_PROMPT.format(max_items=max_items, transcript=transcript),
-            source_type=_capture_source(transcript_path),
+            source_type=source_from_capture_host(app),
             project=project,
             transcript_path=transcript_path,
+            app=app,
             max_items=max_items,
             # Advance the watermark so no turn is captured twice and journal what
             # was stored. Only hosts with a session-end backstop count the soft cap.
@@ -923,7 +883,8 @@ def consolidate_compact_event(payload: dict) -> int:
     """
     cfg = load_config(get_poppy_dir())
     project = project_from_cwd(payload.get("cwd"))
-    if not is_enabled(cfg, project=project):
+    app = backend.app_from_payload(payload)
+    if not is_enabled(cfg, project=project, app=app):
         return 0
 
     session_id = payload.get("session_id")
@@ -948,9 +909,10 @@ def consolidate_compact_event(payload: dict) -> int:
         session_id=event_id,
         # Cap summary input — compact_summary can run several KB; keep prompt small.
         prompt=COMPACT_CONSOLIDATION_PROMPT.format(max_items=max_items, summary=summary[:12000]),
-        source_type=_capture_source(transcript_path) if transcript_path else source_from_host_cli(None),
+        source_type=source_from_capture_host(app),
         project=project,
         transcript_path=transcript_path,
+        app=app,
         max_items=max_items,
         journal=True,
     )

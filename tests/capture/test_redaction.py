@@ -275,6 +275,7 @@ def test_extraction_output_is_redacted_before_store(
         redaction_literals=["literal-secret"],
         redaction_env_vars=["POPPY_TEST_CAPTURE_TOKEN"],
         consolidate_model="test-model",
+        consolidate_base_url="https://llm.test/v1",
         consolidate_api_key="test-key",
     )
     engine = SeedEngine(db_path=tmp_path / "memories.db")

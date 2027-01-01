@@ -19,8 +19,8 @@ details, which this page does not repeat.
 | [`engine/`](../src/poppy/engine/) | Retrieval. `interface.py` is the `RetrievalEngine` contract, `registry.py` keeps name resolution for research callers, `seed.py` is the internal SQLite FTS5 fallback, `bloom.py` is a thin subclass of `_hybrid.py` (keywords plus vectors, then a cross-encoder rerank). Model loading lives in `_fastembed_loader.py`, `_model_holder.py` and `_model_cache.py`; `_daemon_models.py` borrows the daemon's loaded models over HTTP; `migration.py` restores enriched text and embeddings together. |
 | [`runtime.py`](../src/poppy/runtime.py) | `get_engine` builds the single `bloom` pipeline, checks its models and falls back to `seed` when dependencies or models cannot load. Old `engine` settings are ignored. `get_fast_engine` returns model-free `seed` for hooks. |
 | [`tombstones.py`](../src/poppy/tombstones.py) | The Trash store (seven-day soft delete) and sync bookkeeping: which server knows which memory, and which deletions were sent. `ui/tombstones.py` is an alias kept for old imports. |
-| [`capture/`](../src/poppy/capture/) | Building blocks of automatic capture: consent policy, transcript readers, window and watermark, turn cadence, the per-session lock, the reconciler (dedupe against the store before writing), the orchestrator, journal, backend health, secret redaction, and the session banner. |
-| [`consolidation.py`](../src/poppy/consolidation.py) | The capture entry points (`consolidate_capture_event`, `consolidate_compact_event`, `consolidate_stop_event`) and the LLM backends behind `call_llm`: the host coding-agent CLI first, then an OpenAI-compatible endpoint. |
+| [`capture/`](../src/poppy/capture/) | Building blocks of automatic capture: which receiver a chat may go to (`backend.py`), consent policy, transcript readers, window and watermark, turn cadence, the per-session lock, the reconciler (dedupe against the store before writing), the orchestrator, journal, backend health, secret redaction, and the session banner. |
+| [`consolidation.py`](../src/poppy/consolidation.py) | The capture entry points (`consolidate_capture_event`, `consolidate_compact_event`, `consolidate_stop_event`) and the LLM backends behind `call_llm`: the own command line tool of the app the chat came from, then the OpenAI-compatible model the user chose. |
 | [`sync/`](../src/poppy/sync/) | Sync to Trags. `__init__.py` holds `sync`, `pull` and `push`; `client.py` is the HTTP client; `serializer.py` the wire format; `state.py` the sync state file; `choice.py` what may be uploaded (the answer to the setup question, kept in `config.json`); `auto.py` the trigger and background worker. |
 | [`mcp_server/`](../src/poppy/mcp_server/) | `server.py` defines the MCP tools; `daemon.py` the shared HTTP daemon, which also serves model inference; `auth.py` its token; `forwarder.py` bridges a stdio client to the daemon; `lifecycle.py` installs, starts and stops it with launchd or systemd; `assembly.py` formats recall context. |
 | [`ui/`](../src/poppy/ui/) | The local web dashboard (`server.py` plus `static/`). |
@@ -76,7 +76,12 @@ given `consolidation.py:consolidate_capture_event` →
 successful extract and reconcile) → back in `run_capture_worker`,
 `sync/auto.py:trigger` if anything was stored. The
 end-of-session and post-compaction backstops follow the same shape through
-`_session_end_worker` and `_post_compact_worker`. Note that the flow starts in
+`_session_end_worker` and `_post_compact_worker`. Each entry point identifies the
+app once with `capture/backend.py:app_from_payload` and carries it in the
+`CapturePlan`, so the extraction and the conflict check in
+`reconcile_and_ingest` use the same receiver. `capture/backend.py` is the only
+place that decides who that may be; with no receiver, `call_llm` sends nothing and
+the watermark stays where it was. Note that the flow starts in
 `cli/`, passes through `consolidation.py`, and only its middle lives in
 `capture/`.
 
@@ -142,11 +147,10 @@ Outside the data directory: downloaded models are cached under
 `POPPY_FASTEMBED_CACHE` if set, else `$XDG_CACHE_HOME/fastembed`, else
 `~/.cache/fastembed` (`engine/_model_cache.py:fastembed_cache_dir`). The
 encryption key comes from `POPPY_DB_KEY` if set, else the OS keychain
-(`encryption.py:resolve_key`). The Trags key goes to the keychain too, but falls
-back to `config.json` when the keychain write cannot be read back
-(`config.py:_save_trags_api_key`), and `consolidate-api-key` set through
-`poppy config` is stored in `config.json`, so treat that file as secret. `setup/` edits each client's own config
-files.
+(`encryption.py:resolve_key`). The Trags key and the chosen model's key
+(`config.py:STORED_KEYS`) go to the keychain too, but fall back to `config.json`
+when the keychain write cannot be read back (`config.py:_stored_key_save`), so
+treat that file as secret. `setup/` edits each client's own config files.
 
 ## Import direction
 

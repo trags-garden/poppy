@@ -22,13 +22,13 @@ CONFIG_FILENAME = "config.json"
 CONFIG_LOCK_FILENAME = "config.json.lock"
 _T = TypeVar("_T")
 
-# The Trags sync API key is kept in the OS keychain (the same credential store
-# the encryption key uses), not in config.json, whenever a keychain backend is
-# available. config.json still holds any consolidate API key and, on hosts with
-# no keychain, the trags key as a documented fallback. ~/.poppy holds the local
-# memory DB. These are owner-only secrets, so the file is 0600 and the directory
-# 0700 (the latter via ``ensure_poppy_dir``). Default umask leaves new files
-# world-readable (0644), which would leak them to other local accounts.
+# API keys (Trags sync, and the model chosen for saving) are kept in the OS
+# keychain (the same credential store the encryption key uses), not in
+# config.json, whenever a keychain backend is available. On hosts with no
+# keychain, config.json holds them as a documented fallback. ~/.poppy holds the
+# local memory DB. These are owner-only secrets, so the file is 0600 and the
+# directory 0700 (the latter via ``ensure_poppy_dir``). Default umask leaves new
+# files world-readable (0644), which would leak them to other local accounts.
 _CONFIG_FILE_MODE = stat.S_IRUSR | stat.S_IWUSR  # 0o600
 
 # Environment override for the Trags API key. A deliberate escape hatch for
@@ -37,6 +37,20 @@ _CONFIG_FILE_MODE = stat.S_IRUSR | stat.S_IWUSR  # 0o600
 # visible to anything that can read the process environment, so it is the lesser
 # option, documented as such.
 TRAGS_API_KEY_ENV = "POPPY_TRAGS_API_KEY"
+
+
+@dataclass(frozen=True)
+class StoredKey:
+    """An API key that belongs in the OS keychain rather than in config.json."""
+
+    attr: str  # the PoppyConfig field, also its name in config.json
+    setting: str  # the `config set` name, also the keychain account prefix
+    env: str  # the environment variable that wins over the stored key
+
+
+TRAGS_KEY = StoredKey("trags_api_key", "trags-api-key", TRAGS_API_KEY_ENV)
+CONSOLIDATE_KEY = StoredKey("consolidate_api_key", "consolidate-api-key", "POPPY_CONSOLIDATE_API_KEY")
+STORED_KEYS: dict[str, StoredKey] = {key.setting: key for key in (TRAGS_KEY, CONSOLIDATE_KEY)}
 
 # The consent and default-on precedence rule uses tri-state auto-capture consent,
 # owned by ConsolidationPolicy and set via `poppy autocapture` / the setup prompt,
@@ -70,13 +84,17 @@ class PoppyConfig:
     poppy_dir: Path = field(default_factory=lambda: Path.home() / ".poppy")
     trags_api_key: str | None = None
     trags_api_url: str = DEFAULT_TRAGS_API_URL
-    # Stop-hook consolidation. When enabled, the Stop hook tries the host CLI
-    # (claude -p / cursor-agent -p / codex exec / gemini -p) first, then falls back to an
-    # OpenAI-compatible endpoint configured here.
     consolidate_enabled: bool = False
+    # The model the user chose for chats whose own app tool is missing or fails:
+    # a name and an OpenAI-compatible address, both required. Managed by
+    # `poppy autocapture model`; poppy.capture.backend decides when it is used.
     consolidate_model: str | None = None
     consolidate_base_url: str | None = None
     consolidate_api_key: str | None = None
+    # The address the stored key was given for, as scheme, host and port. The key
+    # is only ever sent there, even if an old copy survives in a keychain this
+    # session cannot reach. None means the key may not be used at all.
+    consolidate_key_origin: str | None = None
     # Consent and default-on precedence: pending | granted |
     # denied. Migrated from the legacy consolidate_enabled bool on load; managed
     # by `poppy autocapture` and the setup prompt. Both granted and denied persist.
@@ -136,6 +154,14 @@ class PoppyConfig:
     # could not tell whether the install synced there (see _pin_legacy_api_url).
     # Saves then leave the URL out, so the guess never reaches disk.
     _api_url_provisional: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self._bind_model_key()
+
+    def _bind_model_key(self) -> None:
+        """Tie a key that came together with an address to that address."""
+        if self.consolidate_api_key and self.consolidate_base_url and self.consolidate_key_origin is None:
+            self.consolidate_key_origin = model_address_origin(self.consolidate_base_url)
 
     def set(self, key: str, value: str) -> object:
         """Parse and apply a `config set` value; returns the parsed value."""
@@ -330,6 +356,64 @@ def _parse_trags_api_url(value: str, key: str) -> str:
     return value
 
 
+def model_address_host(value: str) -> str | None:
+    """The host of a usable model address, or None when Poppy cannot use it.
+
+    Credentials are refused because the address is shown to the user and written
+    to config.json, and a query or fragment because the request path is appended
+    to the end.
+    """
+    try:
+        url = urlsplit(value)
+        url.port  # Validate a supplied port too.
+        host = url.hostname
+    except ValueError:
+        return None
+    if url.scheme not in ("http", "https") or not host or "@" in url.netloc or url.query or url.fragment:
+        return None
+    if "\\" in value or any(char.isspace() or ord(char) < 32 for char in value):
+        return None
+    return host
+
+
+def model_address_origin(value: str) -> str | None:
+    """Scheme, host and port of a model address: what a key belongs to.
+
+    Another port can be another service, and http instead of https would send the
+    key in the clear, so the host alone is not enough.
+    """
+    host = model_address_host(value)
+    if host is None:
+        return None
+    url = urlsplit(value)
+    port = url.port or (443 if url.scheme == "https" else 80)
+    return f"{url.scheme}://{host.lower().removesuffix('.')}:{port}"
+
+
+def _apply_consolidate_base_url(config: "PoppyConfig", value: object) -> None:
+    config.consolidate_base_url = str(value)
+    # Also drops a key with no recorded address: nobody can say whose it is.
+    if config.consolidate_key_origin is None or config.consolidate_key_origin != model_address_origin(str(value)):
+        config.consolidate_api_key = ""
+        config.consolidate_key_origin = None
+
+
+def _apply_consolidate_api_key(config: "PoppyConfig", value: object) -> None:
+    config.consolidate_api_key = str(value)
+    # The saved address, never the one in the environment: the key is saved next to
+    # it, and outlives any variable.
+    address = config.consolidate_base_url
+    config.consolidate_key_origin = model_address_origin(address) if value and address else None
+
+
+def _parse_consolidate_base_url(value: str, key: str) -> str:
+    # An empty value clears the setting. The value is never repeated in the
+    # error, since a rejected one may hold a password.
+    if value and model_address_host(value) is None:
+        raise ValueError(f"{key} must be an http or https address with a host, without a login, key or query in it.")
+    return value
+
+
 def _parse_score(value: str, key: str) -> float:
     try:
         score = float(value)
@@ -477,18 +561,22 @@ def _score_loader(attr: str) -> Callable[["PoppyConfig", dict], None]:
     return load
 
 
-def _save_trags_api_key(config: "PoppyConfig", data: dict) -> None:
+def _stored_key_save(key: StoredKey) -> Callable[["PoppyConfig", dict], None]:
     # Prefer the OS keychain over plaintext in config.json.
     #   ""    -> an explicit user clear: drop any keychain entry, write nothing.
     #   value -> store in the keychain; only fall back to the file (documented,
     #            for headless / CI) when the keychain write cannot be read back.
     #   None  -> not materialized in this object (e.g. already in the keychain);
     #            leave the keychain untouched and write nothing.
-    if config.trags_api_key == "":
-        _delete_trags_key_from_keychain(config)
-    elif config.trags_api_key is not None:
-        if not _store_trags_key_in_keychain(config):
-            data["trags_api_key"] = config.trags_api_key
+    def save(config: "PoppyConfig", data: dict) -> None:
+        value = getattr(config, key.attr)
+        if value == "":
+            _delete_key_from_keychain(key, config)
+        elif value is not None:
+            if not _store_key_in_keychain(key, config):
+                data[key.attr] = value
+
+    return save
 
 
 def _synced_with_legacy_api_url(poppy_dir: Path) -> bool | None:
@@ -578,11 +666,6 @@ def _save_trags_api_url(config: "PoppyConfig", data: dict) -> None:
         data["trags_api_url"] = url
 
 
-def _load_trags_api_key(config: "PoppyConfig", data: dict) -> None:
-    if "trags_api_key" in data:
-        config.trags_api_key = data["trags_api_key"]
-
-
 # The registry order is the on-disk write order, kept byte-identical to the old
 # save_config. SETTINGS_MAP and _SETTABLE are derived views of the settable
 # entries (settings_name is not None).
@@ -591,8 +674,7 @@ _REGISTRY: tuple[ConfigKey, ...] = (
         "trags_api_key",
         settings_name="trags-api-key",
         parse=_parse_str,
-        save=_save_trags_api_key,
-        load=_load_trags_api_key,
+        save=_stored_key_save(TRAGS_KEY),
     ),
     _key(
         "trags_api_url",
@@ -610,8 +692,21 @@ _REGISTRY: tuple[ConfigKey, ...] = (
         parse=_bool_parser("consolidate-enabled", "true/false"),
     ),
     _key("consolidate_model", settings_name="consolidate-model", default=None, parse=_parse_str),
-    _key("consolidate_base_url", settings_name="consolidate-base-url", default=None, parse=_parse_str),
-    _key("consolidate_api_key", settings_name="consolidate-api-key", default=None, parse=_parse_str),
+    _key(
+        "consolidate_base_url",
+        settings_name="consolidate-base-url",
+        default=None,
+        parse=_parse_consolidate_base_url,
+        apply=_apply_consolidate_base_url,
+    ),
+    _key(
+        "consolidate_api_key",
+        settings_name="consolidate-api-key",
+        parse=_parse_str,
+        apply=_apply_consolidate_api_key,
+        save=_stored_key_save(CONSOLIDATE_KEY),
+    ),
+    _key("consolidate_key_origin", default=None),
     _key("consent", default="pending", save=_default_save("consent", "pending", _identity), load=_load_consent),
     _key(
         "disabled_projects",
@@ -707,18 +802,18 @@ def parse_setting(key: str, value: str) -> object:
 
 @dataclass(frozen=True)
 class ConsolidateSettings:
-    """End-of-session LLM consolidation settings, env overriding config.
+    """The model settings made in Poppy, env overriding config.
 
-    ``POPPY_CONSOLIDATE_*`` env vars win over config.json; the OpenAI-compatible
-    api_key also falls back to ``OPENAI_API_KEY``. ``max_items`` is read lazily
-    (only when accessed) so building this for the model/base_url/api_key trio
-    never parses ``POPPY_CONSOLIDATE_MAX_ITEMS`` — matching the old split where a
-    bad max-items value only surfaced where max-items was actually used.
+    Only ``POPPY_CONSOLIDATE_*`` variables and config.json count: a variable
+    such as ``OPENAI_BASE_URL`` was set for another program and is not a choice
+    made here. The key is not part of this, since reading it can mean a keychain
+    read (see ``resolve_stored_key``). ``max_items`` is read lazily (only when
+    accessed), so a bad ``POPPY_CONSOLIDATE_MAX_ITEMS`` value only surfaces
+    where max-items is actually used.
     """
 
     model: str | None
     base_url: str | None
-    api_key: str | None
 
     @property
     def max_items(self) -> int:
@@ -726,41 +821,35 @@ class ConsolidateSettings:
 
 
 def resolved_consolidate_settings(cfg: PoppyConfig) -> ConsolidateSettings:
-    """The single seam for consolidate model/base_url/api_key/max_items precedence.
+    """The single seam for consolidate model/base_url/max_items precedence.
 
-    Model precedence is ``POPPY_CONSOLIDATE_MODEL``, then ``consolidate_model``.
-    The model applies only to the OpenAI-compatible backend, since host CLIs
-    pick their own.
+    The model applies only to the address set with it, since an app's own tool
+    picks its own.
     """
-    model = os.environ.get("POPPY_CONSOLIDATE_MODEL") or cfg.consolidate_model
-    # OPENAI_BASE_URL is the last resort so that pointing the shell at a local
-    # or proxied OpenAI-compatible server keeps working without poppy-specific
-    # config, mirroring the OPENAI_API_KEY fallback below.
-    base_url = (
-        os.environ.get("POPPY_CONSOLIDATE_BASE_URL") or cfg.consolidate_base_url or os.environ.get("OPENAI_BASE_URL")
+    return ConsolidateSettings(
+        model=os.environ.get("POPPY_CONSOLIDATE_MODEL") or cfg.consolidate_model,
+        base_url=os.environ.get("POPPY_CONSOLIDATE_BASE_URL") or cfg.consolidate_base_url,
     )
-    api_key = os.environ.get("POPPY_CONSOLIDATE_API_KEY") or cfg.consolidate_api_key or os.environ.get("OPENAI_API_KEY")
-    return ConsolidateSettings(model=model, base_url=base_url, api_key=api_key)
 
 
-# --- Trags API key: OS keychain storage + resolution ----------------------
+# --- API keys: OS keychain storage + resolution ---------------------------
 #
-# The key lives in the OS keychain (via poppy.keychain, the module the
+# Every StoredKey lives in the OS keychain (via poppy.keychain, the module the
 # encryption feature introduced), not plaintext config.json, whenever a keyring
-# backend is available. resolve_trags_api_key() is the single read seam; every
+# backend is available. resolve_stored_key() is the single read seam; every
 # consumer goes through it so the storage location stays an implementation
 # detail. This is local secret hygiene, not zero-knowledge: anything running as
 # your user that can read the keychain can read the key.
 
 
-def _trags_key_account(poppy_dir: Path) -> str:
-    """Keychain account for a store's Trags API key, unique per store directory.
+def _key_account(key: StoredKey, poppy_dir: Path) -> str:
+    """Keychain account for one of a store's API keys, unique per store directory.
 
     Distinct from the ``db-key:`` accounts poppy.encryption uses, and keyed on
     the resolved directory so several stores (the real store, per-project dirs,
     test dirs) never clobber each other's key in one keychain.
     """
-    return f"trags-api-key:{poppy_dir.resolve()}"
+    return f"{key.setting}:{poppy_dir.resolve()}"
 
 
 # Per-process cache of the keychain read, keyed by account. config.json is read
@@ -774,32 +863,32 @@ def _trags_key_account(poppy_dir: Path) -> str:
 # long-lived process (the MCP server) that cached "no key" before onboarding
 # will re-read the keychain once `poppy setup trags` in another process rewrites
 # the file. Each account maps to (signature, value).
-_TRAGS_KEY_CACHE: dict[str, tuple[object, str | None]] = {}
+_KEY_CACHE: dict[str, tuple[object, str | None]] = {}
 
 
-# What this process's last keychain attempt for a store's Trags key actually
+# What this process's last keychain attempt for a store's API key actually
 # did, keyed by account: one of the ``keychain`` outcome constants. The write
 # and delete helpers below record it so a caller reporting a fallback names the
 # failure that happened, instead of probing a different entry afterwards and
 # classifying a different attempt at a different time. Absent means
 # this process has not tried.
-_TRAGS_KEY_OUTCOME: dict[str, str] = {}
+_KEY_OUTCOME: dict[str, str] = {}
 
 
-def trags_key_keychain_outcome(poppy_dir: Path) -> str | None:
-    """What this process's last Trags-key keychain write or delete did.
+def stored_key_outcome(key: StoredKey, poppy_dir: Path) -> str | None:
+    """What this process's last keychain write or delete of ``key`` did.
 
     One of the ``poppy.keychain`` outcome constants, or ``None`` when this
     process never touched the keychain for this store (a fresh ``poppy doctor``),
     in which case the caller has to probe the session instead.
     """
-    return _TRAGS_KEY_OUTCOME.get(_trags_key_account(poppy_dir))
+    return _KEY_OUTCOME.get(_key_account(key, poppy_dir))
 
 
-def _reset_trags_key_cache() -> None:
+def _reset_key_cache() -> None:
     """Clear the keychain read cache. For tests and after an out-of-band change."""
-    _TRAGS_KEY_CACHE.clear()
-    _TRAGS_KEY_OUTCOME.clear()
+    _KEY_CACHE.clear()
+    _KEY_OUTCOME.clear()
 
 
 def _config_signature(poppy_dir: Path) -> object:
@@ -819,7 +908,7 @@ def _config_signature(poppy_dir: Path) -> object:
     return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
-def _keychain_get_trags_key(account: str) -> str | None:
+def _keychain_get_key(account: str) -> str | None:
     """Read the key from the OS keychain, or None if unavailable / absent.
 
     Any failure (no backend, ``keyring`` not installed, backend error) is treated
@@ -834,26 +923,32 @@ def _keychain_get_trags_key(account: str) -> str | None:
 
 
 def resolve_trags_api_key(config: PoppyConfig) -> str | None:
-    """The effective Trags API key: env override, else config file, else keychain.
+    """The effective Trags API key."""
+    return resolve_stored_key(TRAGS_KEY, config)
 
-    ``POPPY_TRAGS_API_KEY`` always wins. A plaintext key in config.json is
+
+def resolve_stored_key(key: StoredKey, config: PoppyConfig) -> str | None:
+    """The effective value of ``key``: env override, else config file, else keychain.
+
+    The environment variable always wins. A plaintext key in config.json is
     only kept when the keychain could not be verified for it in the writing
     session, so the file is always the newest write; the keychain may hold the
     same or an older value. Without a file key, the OS keychain is
     consulted (cached per process). Returns None when no key can be read from
     any source in this session.
     """
-    env = os.environ.get(TRAGS_API_KEY_ENV)
+    env = os.environ.get(key.env)
     if env:
         return env
-    if config.trags_api_key:
-        return config.trags_api_key
-    account = _trags_key_account(config.poppy_dir)
+    in_file = getattr(config, key.attr)
+    if in_file:
+        return in_file
+    account = _key_account(key, config.poppy_dir)
     signature = _config_signature(config.poppy_dir)
-    cached = _TRAGS_KEY_CACHE.get(account)
+    cached = _KEY_CACHE.get(account)
     if cached is None or cached[0] != signature:
-        value = _keychain_get_trags_key(account)
-        _TRAGS_KEY_CACHE[account] = (signature, value)
+        value = _keychain_get_key(account)
+        _KEY_CACHE[account] = (signature, value)
     else:
         value = cached[1]
     if value:
@@ -863,15 +958,15 @@ def resolve_trags_api_key(config: PoppyConfig) -> str | None:
     return None
 
 
-def _store_trags_key_in_keychain(config: PoppyConfig) -> bool:
-    """Best effort: put ``config.trags_api_key`` in the OS keychain.
+def _store_key_in_keychain(key: StoredKey, config: PoppyConfig) -> bool:
+    """Best effort: put the value ``config`` holds for ``key`` in the OS keychain.
 
     Probe before writing: an unreadable session must not attempt a write, and
     an exact existing value needs no rewrite. Otherwise, write and read back
     the exact value in this process before returning True. False (no backend,
     error, or mismatch) tells save_config to fall back to plaintext config.json,
     and records which of the three steps failed (see
-    ``trags_key_keychain_outcome``) so a caller explaining the fallback names
+    ``stored_key_outcome``) so a caller explaining the fallback names
     the real failure instead of guessing at one later.
 
     Gates on ``keychain.available`` and not ``keychain.writable``: this writes
@@ -881,10 +976,11 @@ def _store_trags_key_in_keychain(config: PoppyConfig) -> bool:
     """
     from poppy import keychain  # noqa: PLC0415
 
-    account = _trags_key_account(config.poppy_dir)
+    account = _key_account(key, config.poppy_dir)
+    value = getattr(config, key.attr)
 
     def record(outcome: str) -> bool:
-        _TRAGS_KEY_OUTCOME[account] = outcome
+        _KEY_OUTCOME[account] = outcome
         return outcome == keychain.PROBE_OK
 
     try:
@@ -895,43 +991,43 @@ def _store_trags_key_in_keychain(config: PoppyConfig) -> bool:
         except Exception:
             # Reads are refused, so a write could not have been verified either.
             return record(keychain.PROBE_READBACK_FAILED)
-        if stored != config.trags_api_key:
+        if stored != value:
             try:
-                keychain.set_secret(account, config.trags_api_key)
+                keychain.set_secret(account, value)
             except Exception:
                 return record(keychain.PROBE_WRITE_REJECTED)
             try:
                 written = keychain.get_secret(account)
             except Exception:
                 return record(keychain.PROBE_READBACK_FAILED)
-            if written != config.trags_api_key:
+            if written != value:
                 return record(keychain.PROBE_READBACK_FAILED)
     except Exception:
         # A failure outside those three steps: nothing honest to name, so record
         # nothing and let the caller fall back to probing the session.
-        _TRAGS_KEY_OUTCOME.pop(account, None)
+        _KEY_OUTCOME.pop(account, None)
         return False
     # Do not retain a cached miss even if the subsequent config rewrite fails.
-    _TRAGS_KEY_CACHE.pop(account, None)
+    _KEY_CACHE.pop(account, None)
     return record(keychain.PROBE_OK)
 
 
-def _delete_trags_key_from_keychain(config: PoppyConfig) -> None:
-    """Remove the key from the keychain (best effort).
+def _delete_key_from_keychain(key: StoredKey, config: PoppyConfig) -> None:
+    """Remove ``key`` from the keychain (best effort).
 
     A refused delete (``KeychainUnavailable``) is swallowed here so the
-    file copy is still cleared, and recorded (see ``trags_key_keychain_outcome``)
+    file copy is still cleared, and recorded (see ``stored_key_outcome``)
     so the caller can report the entry that may have survived. The caller also
-    re-reads ``trags_api_key_location`` as a backstop, for a refusal this layer
+    re-reads ``stored_key_location`` as a backstop, for a refusal this layer
     could not see.
 
     No explicit cache invalidation: the surrounding save_config rewrites
-    config.json, which changes the stat signature resolve_trags_api_key keys on,
+    config.json, which changes the stat signature resolve_stored_key keys on,
     so the next resolve re-reads.
     """
     from poppy import keychain  # noqa: PLC0415
 
-    account = _trags_key_account(config.poppy_dir)
+    account = _key_account(key, config.poppy_dir)
     try:
         keychain.delete_secret(account)
     except Exception:
@@ -939,13 +1035,18 @@ def _delete_trags_key_from_keychain(config: PoppyConfig) -> None:
         # survived it. Where no backend is usable at all (a headless host, where
         # the key was in config.json for exactly that reason) the delete fails
         # because there was nowhere to delete from, which is not a survival.
-        _TRAGS_KEY_OUTCOME[account] = keychain.DELETE_REFUSED if keychain.available() else keychain.PROBE_NO_BACKEND
+        _KEY_OUTCOME[account] = keychain.DELETE_REFUSED if keychain.available() else keychain.PROBE_NO_BACKEND
         return
-    _TRAGS_KEY_OUTCOME[account] = keychain.PROBE_OK
+    _KEY_OUTCOME[account] = keychain.PROBE_OK
 
 
 def trags_api_key_location(poppy_dir: Path) -> str:
-    """Where the key is actually persisted for this store: ``keychain``,
+    """Where this store's Trags API key is persisted."""
+    return stored_key_location(TRAGS_KEY, poppy_dir)
+
+
+def stored_key_location(key: StoredKey, poppy_dir: Path) -> str:
+    """Where ``key`` is actually persisted for this store: ``keychain``,
     ``config-file``, ``keychain-unreadable``, or ``none``.
 
     Reads real state rather than trusting ``keychain.available()``: a backend can
@@ -963,21 +1064,21 @@ def trags_api_key_location(poppy_dir: Path) -> str:
             data = json.loads(cfg_path.read_text())
         except ValueError:
             data = {}
-        if data.get("trags_api_key"):
+        if data.get(key.attr):
             return "config-file"
     try:
         from poppy import keychain  # noqa: PLC0415
 
         if not keychain.available():
             return "none"
-        if keychain.get_secret(_trags_key_account(poppy_dir)):
+        if keychain.get_secret(_key_account(key, poppy_dir)):
             return "keychain"
     except Exception:
         return "keychain-unreadable"
     return "none"
 
 
-def _migrate_trags_key_to_keychain(config: PoppyConfig) -> None:
+def _migrate_key_to_keychain(key: StoredKey, config: PoppyConfig) -> None:
     """Move a plaintext key from config.json into the OS keychain, once.
 
     Transparent upgrade path: the first load after an upgrade on a
@@ -987,20 +1088,20 @@ def _migrate_trags_key_to_keychain(config: PoppyConfig) -> None:
     (the key stays in config.json as the documented headless fallback).
     Never raises: a migration problem must not break a config load.
     """
-    if not config.trags_api_key:
+    migrated = getattr(config, key.attr)
+    if not migrated:
         return
-    if not _store_trags_key_in_keychain(config):
+    if not _store_key_in_keychain(key, config):
         return
     # Scrub from the in-memory copy and from the current file on disk.
     # The save rewrites config.json, changing the signature resolve keys on, so
     # the next resolve re-reads the now-populated keychain.
-    migrated_key = config.trags_api_key
-    config.trags_api_key = None
+    setattr(config, key.attr, None)
 
     def scrub(current: PoppyConfig) -> None:
         # A key changed since this load belongs to the newer writer.
-        if current.trags_api_key == migrated_key:
-            current.trags_api_key = None
+        if getattr(current, key.attr) == migrated:
+            setattr(current, key.attr, None)
 
     try:
         update_config(config.poppy_dir, scrub)
@@ -1206,12 +1307,15 @@ def load_config(poppy_dir: Path | None = None, *, _locked: bool = False) -> Popp
         data = _read_config_data(config_path)
         for entry in _REGISTRY:
             entry.load(config, data)
+        # A key saved by a version that did not record this.
+        config._bind_model_key()
     _pin_legacy_api_url(config, data, _locked=_locked)
-    # Transparent one-time upgrade: relocate any plaintext key into the keychain
-    # and scrub it from the file. No-op once migrated, or on headless hosts.
+    # Transparent one-time upgrade: relocate any plaintext keys into the keychain
+    # and scrub them from the file. No-op once migrated, or on headless hosts.
     # An update's save already migrates plaintext keys, without nested locking.
     if not _locked:
-        _migrate_trags_key_to_keychain(config)
+        for key in STORED_KEYS.values():
+            _migrate_key_to_keychain(key, config)
     return config
 
 

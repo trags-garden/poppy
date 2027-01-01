@@ -482,6 +482,8 @@ def create_mcp_server(
         if result.get("wrote") is False:
             # check_conflicts dry-run — surface the candidates only.
             cs = result.get("conflicts") or []
+            if cs and "error" in cs[0]:
+                return f"{cs[0]['error']} (Nothing was written.)"
             if not cs:
                 return "No conflict candidates. (Nothing was written.)"
             lines = [f"{len(cs)} conflict candidate(s):"]
@@ -496,7 +498,9 @@ def create_mcp_server(
             else f"Remembered: {result['id']}"
         )
         cs = result.get("conflicts") or []
-        if cs:
+        if cs and "error" in cs[0]:
+            base += f"\n  {cs[0]['error']}"
+        elif cs:
             tail = "; ".join(f"{c['id']}@{c.get('confidence', 0):.2f}" for c in cs[:3])
             base += f"\n  ⚠ may supersede: {tail}"
         return base

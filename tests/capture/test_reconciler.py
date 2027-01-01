@@ -159,7 +159,9 @@ def test_contradiction_supersedes_above_threshold(
     )
 
     replacement = _mk("new", "Use bge-large for embeddings instead.")
-    summary = reconcile_and_ingest([replacement], engine=engine, cfg=PoppyConfig(), poppy_dir=tmp_path)
+    summary = reconcile_and_ingest(
+        [replacement], engine=engine, cfg=PoppyConfig(), poppy_dir=tmp_path, app="claude-code"
+    )
 
     assert summary.superseded == 1
     assert summary.added == 0
@@ -269,7 +271,7 @@ def test_supersede_is_reversible_tombstone_written(
     )
 
     new = _mk("new", "Use bge-large for embeddings instead.")
-    reconcile_and_ingest([new], engine=engine, cfg=PoppyConfig(), poppy_dir=tmp_path)
+    reconcile_and_ingest([new], engine=engine, cfg=PoppyConfig(), poppy_dir=tmp_path, app="claude-code")
 
     tomb = TombstoneStore(tmp_path / "memories.db").get("existing")
     assert tomb is not None, "superseded memory must be restorable from a tombstone"

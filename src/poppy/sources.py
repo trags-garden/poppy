@@ -26,7 +26,7 @@ GENERIC_AGENT = "agent"
 _ALIASES: dict[str, tuple[str, ...]] = {
     "claude-code": ("claude-code", "claudecode", "claude-code-cli"),
     "cursor": ("cursor",),
-    "codex": ("codex", "codex-cli"),
+    "codex": ("codex", "codex-cli", "codex-mcp-client"),
     "gemini": ("gemini", "gemini-cli", "gemini cli"),
     "goose": ("goose",),
     "windsurf": ("windsurf",),
@@ -35,18 +35,6 @@ _ALIASES: dict[str, tuple[str, ...]] = {
 }
 _RAW_TO_SOURCE: dict[str, str] = {raw: canon for canon, raws in _ALIASES.items() for raw in raws}
 
-# Host coding-agent CLI executable (as returned by `consolidation.detect_host_cli`)
-# -> canonical source app. Auto-capture classifies the host CLI to pick an
-# extraction backend; that same classification IS the memory's provenance, so it
-# must resolve here rather than being hardcoded at each capture site. The Claude
-# Code CLI's executable is ``claude`` but its source app is spelled ``claude-code``.
-_HOST_CLI_TO_SOURCE: dict[str, str] = {
-    "claude": "claude-code",
-    "cursor-agent": "cursor",
-    "codex": "codex",
-    "gemini": "gemini",
-}
-
 _CAPTURE_HOST_TO_SOURCE: dict[str, str] = {
     "claude-code": "claude-code",
     "cursor": "cursor",
@@ -54,10 +42,11 @@ _CAPTURE_HOST_TO_SOURCE: dict[str, str] = {
     "gemini": "gemini",
 }
 
-# Source app stamped on an auto-captured memory when the host CLI cannot be
-# classified (no transcript path, or nothing recognized on PATH — e.g. an
-# OpenAI-compat fallback with no host CLI). Preserves the historical stamp so
-# pre-fix captures stay attributed to Claude Code rather than going unattributed.
+# Source app stamped on an auto-captured memory when nothing says which app the
+# chat came from (no transcript path, or one that is not recognized). Preserves
+# the historical stamp so these captures stay attributed to Claude Code rather
+# than going unattributed. It is a label only: it never decides where a chat's
+# text may be sent.
 DEFAULT_CAPTURE_SOURCE = "claude-code"
 
 # Source apps used by bulk-import integrations. These may carry synthetic
@@ -79,28 +68,17 @@ def _slugify(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", value.strip().lower()).strip("-")
 
 
-def source_from_host_cli(cli: str | None) -> str:
-    """Resolve the source app for an auto-captured memory from its host CLI.
+def source_from_capture_host(host: str | None) -> str:
+    """Resolve auto-capture provenance from the app a chat was identified as.
 
-    ``cli`` is the executable name `consolidation.detect_host_cli` picked for the
-    session (``claude`` / ``codex`` / ``gemini``), or ``None`` when no host CLI
-    was detected. Known CLIs map through ``_HOST_CLI_TO_SOURCE``; an unknown but
-    non-empty CLI is slugified so its real provenance is preserved (mirroring
-    `normalize_client`); missing/unclassifiable falls back to
+    An app without an entry is slugified so its real provenance is preserved
+    (mirroring `normalize_client`); an unidentified one falls back to
     ``DEFAULT_CAPTURE_SOURCE`` so a capture is never left unattributed.
     """
-    if not cli:
+    if not host:
         return DEFAULT_CAPTURE_SOURCE
-    key = cli.strip().lower()
-    return _HOST_CLI_TO_SOURCE.get(key) or _slugify(key) or DEFAULT_CAPTURE_SOURCE
-
-
-def source_from_capture_host(host: str | None, *, fallback_cli: str | None = None) -> str:
-    """Resolve auto-capture provenance from the transcript adapter's host."""
-    if host:
-        key = host.strip().lower()
-        return _CAPTURE_HOST_TO_SOURCE.get(key) or _slugify(key) or DEFAULT_CAPTURE_SOURCE
-    return source_from_host_cli(fallback_cli)
+    key = host.strip().lower()
+    return _CAPTURE_HOST_TO_SOURCE.get(key) or _slugify(key) or DEFAULT_CAPTURE_SOURCE
 
 
 def normalize_client(raw: str | None) -> str | None:

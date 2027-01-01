@@ -12,7 +12,6 @@ from poppy.sources import (
     normalize_client,
     resolve_source,
     source_from_capture_host,
-    source_from_host_cli,
 )
 
 # ---------- normalize_client ----------
@@ -104,33 +103,29 @@ def test_client_name_from_context_is_defensive(ctx):
     assert client_name_from_context(ctx) is None
 
 
-# ---------- source_from_host_cli ----------
+# ---------- source_from_capture_host ----------
 
 
 @pytest.mark.parametrize(
-    "cli,expected",
+    "app,expected",
     [
-        ("claude", "claude-code"),  # executable is `claude`; source app is `claude-code`
-        ("cursor-agent", "cursor"),
+        ("claude-code", "claude-code"),
+        ("cursor", "cursor"),
         ("codex", "codex"),
         ("gemini", "gemini"),
         ("CODEX", "codex"),  # case-insensitive
     ],
 )
-def test_source_from_host_cli_maps_known(cli, expected):
-    assert source_from_host_cli(cli) == expected
+def test_source_from_capture_host_maps_known(app, expected):
+    assert source_from_capture_host(app) == expected
 
 
-def test_source_from_host_cli_falls_back_when_unclassified():
-    # No host CLI detected (no transcript path / nothing on PATH) -> historical stamp.
-    assert source_from_host_cli(None) == DEFAULT_CAPTURE_SOURCE
-    assert source_from_host_cli("") == DEFAULT_CAPTURE_SOURCE
+def test_source_from_capture_host_falls_back_when_unidentified():
+    # Nothing says which app the chat came from -> historical stamp.
+    assert source_from_capture_host(None) == DEFAULT_CAPTURE_SOURCE
+    assert source_from_capture_host("") == DEFAULT_CAPTURE_SOURCE
 
 
-def test_source_from_host_cli_slugifies_unknown():
-    # An unknown-but-identifying CLI keeps its real provenance rather than being dropped.
-    assert source_from_host_cli("Some Agent") == "some-agent"
-
-
-def test_cursor_transcript_host_maps_to_cursor_source():
-    assert source_from_capture_host("cursor", fallback_cli="claude") == "cursor"
+def test_source_from_capture_host_slugifies_unknown():
+    # An unknown-but-identifying app keeps its real provenance rather than being dropped.
+    assert source_from_capture_host("Some Agent") == "some-agent"

@@ -13,7 +13,14 @@ Tests that exercise telemetry-on behavior opt back in explicitly, either via
 
 from __future__ import annotations
 
+import shutil
+from collections.abc import Callable
+from pathlib import Path
+
 import pytest
+
+_AI_TOOLS = frozenset({"claude", "cursor-agent", "codex", "gemini"})
+_real_which = shutil.which
 
 
 @pytest.fixture(autouse=True)
@@ -45,6 +52,59 @@ def _isolate_poppy_env(tmp_path_factory: pytest.TempPathFactory, monkeypatch: py
     monkeypatch.delenv("POPPY_TELEMETRY_HOST", raising=False)
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_PLUGIN_CACHE_DIR", raising=False)
+    # A developer's own model settings must not decide where a test's text goes.
+    for name in (
+        "POPPY_CONSOLIDATE",
+        "POPPY_CONSOLIDATE_MODEL",
+        "POPPY_CONSOLIDATE_BASE_URL",
+        "POPPY_CONSOLIDATE_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _hide_real_ai_tools(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Never let a test find the AI tools installed on this machine.
+
+    The suite then behaves the same with and without them and can never start
+    one. A stand-in that a test writes into its own ``tmp_path`` is still found.
+    """
+
+    def which(cmd: str, *args, **kwargs) -> str | None:
+        found = _real_which(cmd, *args, **kwargs)
+        if cmd in _AI_TOOLS and found and not Path(found).is_relative_to(tmp_path):
+            return None
+        return found
+
+    monkeypatch.setattr("shutil.which", which)
+
+
+@pytest.fixture
+def ai_tools(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
+    """Make exactly these AI tools look installed: ``ai_tools("codex")``."""
+
+    def install(*names: str) -> None:
+        def which(cmd: str, *args, **kwargs) -> str | None:
+            if cmd in _AI_TOOLS:
+                return f"/usr/bin/{cmd}" if cmd in names else None
+            return _real_which(cmd, *args, **kwargs)
+
+        monkeypatch.setattr("shutil.which", which)
+
+    return install
+
+
+@pytest.fixture
+def chosen_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A finished model choice, so a chat from any app has somewhere it may go.
+
+    For tests about what happens around an extraction. They replace the model
+    call itself, so nothing is ever sent to this address.
+    """
+    monkeypatch.setenv("POPPY_CONSOLIDATE_MODEL", "test-model")
+    monkeypatch.setenv("POPPY_CONSOLIDATE_BASE_URL", "http://localhost:9/v1")
 
 
 @pytest.fixture(autouse=True)
@@ -59,11 +119,11 @@ def _isolate_keychain(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.delenv("POPPY_DB_KEY", raising=False)
     monkeypatch.delenv("POPPY_TRAGS_API_KEY", raising=False)
-    # The Trags-key keychain read is cached per process; clear it so a value
+    # The keychain read of an API key is cached per process; clear it so a value
     # cached in one test can never leak into the next.
-    from poppy.config import _reset_trags_key_cache
+    from poppy.config import _reset_key_cache
 
-    _reset_trags_key_cache()
+    _reset_key_cache()
     try:
         import keyring
         from keyring.backend import KeyringBackend

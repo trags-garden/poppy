@@ -247,6 +247,22 @@ async def test_tool_remember_rejects_blank_content(protocol_server, fast_server,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("option", ["check_conflicts", "auto_supersede"])
+async def test_tool_remember_reports_a_skipped_conflict_check(protocol_server, fast_server, option):
+    """With no tool or model to judge it, the check is skipped but the call succeeds."""
+    async with create_connected_server_and_client_session(protocol_server) as session:
+        first = await session.call_tool("remember", {"content": "We use pytest for tests"})
+        result = await session.call_tool("remember", {"content": "We use unittest for tests", option: True})
+
+    assert first.isError is False and result.isError is False
+    text = result.content[0].text
+    assert "conflict check skipped" in text
+    saved = option == "auto_supersede"
+    assert text.startswith("Remembered:") is saved
+    assert len(fast_server._engine.list_all()) == (2 if saved else 1)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blank", ["", "   ", "\t\r\n", "\u2003\u00a0"])
 @pytest.mark.parametrize("parameter", ["session_summary", "facts[1]"])
 async def test_tool_consolidate_rejects_blank_inputs_before_writing(protocol_server, fast_server, blank, parameter):
@@ -409,6 +425,7 @@ async def test_server_info_reports_poppy_version(protocol_server):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("chosen_model")
 async def test_handle_remember_check_conflicts_dry_run(fast_server, monkeypatch):
     """check_conflicts=True must return candidates and write nothing."""
     await fast_server.handle_remember(content="use all-MiniLM", memory_type="decision", project="poppy")
@@ -439,6 +456,7 @@ async def test_handle_remember_check_conflicts_dry_run(fast_server, monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("chosen_model")
 async def test_handle_remember_auto_supersede_path(fast_server, monkeypatch):
     """auto_supersede=True with a single high-confidence conflict triggers supersede."""
     first = await fast_server.handle_remember(content="use all-MiniLM", memory_type="decision", project="poppy")

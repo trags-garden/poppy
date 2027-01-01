@@ -1,9 +1,11 @@
+import copy
 import datetime
 import errno
 import json
 import os
 from collections import deque
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
 from click.core import ParameterSource
@@ -11,11 +13,25 @@ from click.core import ParameterSource
 from poppy import __version__, telemetry, update_check
 from poppy.cli.sync_choice import COMMANDS as SYNC_CHOICE_COMMANDS
 from poppy.cli.sync_choice import choice_options, decide, start_sync, waiting_note
-from poppy.config import PoppyConfig, config_key, load_config, parse_setting, update_config
+from poppy.config import (
+    CONSOLIDATE_KEY,
+    STORED_KEYS,
+    PoppyConfig,
+    StoredKey,
+    config_key,
+    load_config,
+    model_address_host,
+    model_address_origin,
+    parse_setting,
+    update_config,
+)
 from poppy.engine.interface import RetrievalEngine
 from poppy.models import WRITABLE_MEMORY_TYPES, Filters
 from poppy.runtime import get_engine as _runtime_get_engine
 from poppy.runtime import get_poppy_dir as _runtime_get_poppy_dir
+
+if TYPE_CHECKING:
+    from poppy.capture.backend import ChosenModel
 
 
 def _get_poppy_dir() -> Path:
@@ -253,7 +269,9 @@ def remember(
         click.echo(f"  ({result.conflict_error})", err=True)
 
     if result.mode == "check":
-        if not result.conflicts:
+        if result.conflict_error:
+            click.echo("Nothing was written.")
+        elif not result.conflicts:
             click.echo("No conflict candidates found. (Nothing was written.)")
         else:
             click.echo(f"{len(result.conflicts)} conflict candidate(s):")
@@ -689,8 +707,8 @@ def migrate_engine(
         click.echo(f"Swept {swept} orphan embeddings (memory rows already deleted).")
 
 
-def _trags_key_keychain_failure(poppy_dir: Path) -> str:
-    """Classify why a store's Trags key is not in the OS keychain.
+def _stored_key_failure(key: StoredKey, poppy_dir: Path) -> str:
+    """Classify why one of a store's API keys is not in the OS keychain.
 
     Prefers what this process's own save actually did (recorded by save_config)
     over a fresh probe: probing writes and reads a *different* entry afterwards,
@@ -700,9 +718,93 @@ def _trags_key_keychain_failure(poppy_dir: Path) -> str:
     measured now. Callers map the outcome to their own wording.
     """
     from poppy import keychain  # noqa: PLC0415
-    from poppy.config import trags_key_keychain_outcome  # noqa: PLC0415
+    from poppy.config import stored_key_outcome  # noqa: PLC0415
 
-    return trags_key_keychain_outcome(poppy_dir) or keychain.probe()
+    return stored_key_outcome(key, poppy_dir) or keychain.probe()
+
+
+def _report_stored_key(key: StoredKey, poppy_dir: Path, *, cleared: bool) -> None:
+    """Say where a key just set was stored, or whether one just cleared is really gone.
+
+    Never echoes the secret back to the terminal / scrollback.
+    """
+    from poppy import keychain
+    from poppy.config import stored_key_location, stored_key_outcome
+
+    name = key.setting
+    key_location = stored_key_location(key, poppy_dir)
+    if cleared:
+        if os.environ.get(key.env):
+            click.echo(f"Note: {key.env} is set in your environment and overrides the stored key.")
+        # Two ways to learn the secret outlived the clear: the delete this
+        # session attempted was refused, or the entry still reads back. The
+        # first is what actually happened; the second is the backstop for a
+        # refusal the delete could not see.
+        refused = stored_key_outcome(key, poppy_dir) == keychain.DELETE_REFUSED
+        if refused or key_location == "keychain":
+            still = "the key is still active" if key_location == "keychain" else "the key may still be active"
+            raise click.ClickException(
+                f"Could not remove {name} from the OS keychain; {still}. "
+                "Re-run from an interactive login session or remove the 'poppy-memory' item "
+                "in your keychain manager."
+            )
+        if key_location == "keychain-unreadable":
+            click.echo(
+                f"Cleared {name} from config.json. This session cannot read the OS keychain, "
+                "so a keychain copy may survive; re-run this command from an interactive login "
+                "session to be sure."
+            )
+        else:
+            click.echo(f"Cleared {name}.")
+        return
+    if key_location == "keychain":
+        click.echo(f"Set {name} (stored in the OS keychain, not config.json).")
+    elif key_location == "config-file":
+        # Name the step that actually failed rather than assuming read-back:
+        # a backend can be present and readable and still refuse the write.
+        reason = {
+            keychain.PROBE_NO_BACKEND: "No OS keychain backend is available here.",
+            keychain.PROBE_WRITE_REJECTED: "The OS keychain rejected the write.",
+            keychain.PROBE_READBACK_FAILED: "The OS keychain could not be read back in this session.",
+        }.get(
+            _stored_key_failure(key, poppy_dir),
+            "The OS keychain could not be used for the key in this session.",
+        )
+        click.echo(
+            f"Set {name} in {poppy_dir / 'config.json'} (plaintext; the file is 0600). "
+            f"{reason} On a headless host, prefer setting "
+            f"{key.env} in the environment over storing the key on disk."
+        )
+    else:
+        # The write went through, but reading the store back says neither
+        # keychain nor file, so do not claim either one holds the key.
+        click.echo(
+            f"Set {name}. This session could not confirm where the key was stored; "
+            "run `poppy doctor` from an interactive login session to check."
+        )
+    if os.environ.get(key.env):
+        click.echo(f"Note: {key.env} is set in your environment and overrides the stored key.")
+
+
+def _has_model_key(config: PoppyConfig) -> bool:
+    from poppy.config import stored_key_location
+
+    location = stored_key_location(CONSOLIDATE_KEY, config.poppy_dir)
+    return bool(config.consolidate_key_origin) or location in ("keychain", "config-file")
+
+
+def _note_dropped_model_key(poppy_dir: Path) -> None:
+    """Say that the key for the previous address is gone, or at least out of use."""
+    from poppy import keychain
+    from poppy.config import stored_key_outcome
+
+    if stored_key_outcome(CONSOLIDATE_KEY, poppy_dir) == keychain.PROBE_OK:
+        click.echo("The saved key was for another address, so it was removed.")
+    else:
+        click.echo(
+            "The saved key was for another address, so Poppy no longer uses it. This session could not "
+            "remove it from the OS keychain; a 'poppy-memory' item may be left in your keychain manager."
+        )
 
 
 @cli.group()
@@ -739,66 +841,25 @@ def config_set(key: str, value: str):
         except telemetry.TelemetryChoiceError as exc:
             raise click.ClickException(str(exc)) from exc
     else:
+        if key in ("consolidate-base-url", CONSOLIDATE_KEY.setting) and value:
+            # A model name in the environment changes neither the address nor the key.
+            _refuse_when_env_decides("POPPY_CONSOLIDATE_BASE_URL")
+        before = load_config(poppy_dir)
+        if key == CONSOLIDATE_KEY.setting and value and not before.consolidate_base_url:
+            raise click.ClickException(
+                "A key belongs to one address, and none is set. Run `poppy autocapture model`, "
+                "or set consolidate-base-url first."
+            )
+        had_model_key = key == "consolidate-base-url" and _has_model_key(before)
         update_config(poppy_dir, lambda config: entry.apply(config, parsed))
-    if key == "trags-api-key":
-        # Never echo the secret back to the terminal / scrollback.
-        from poppy import keychain
-        from poppy.config import TRAGS_API_KEY_ENV, trags_api_key_location, trags_key_keychain_outcome
-
-        key_location = trags_api_key_location(poppy_dir)
-        if value == "":
-            if os.environ.get(TRAGS_API_KEY_ENV):
-                click.echo(f"Note: {TRAGS_API_KEY_ENV} is set in your environment and overrides the stored key.")
-            # Two ways to learn the secret outlived the clear: the delete this
-            # session attempted was refused, or the entry still reads back. The
-            # first is what actually happened; the second is the backstop for a
-            # refusal the delete could not see.
-            refused = trags_key_keychain_outcome(poppy_dir) == keychain.DELETE_REFUSED
-            if refused or key_location == "keychain":
-                still = "the key is still active" if key_location == "keychain" else "the key may still be active"
-                raise click.ClickException(
-                    f"Could not remove trags-api-key from the OS keychain; {still}. "
-                    "Re-run from an interactive login session or remove the 'poppy-memory' item "
-                    "in your keychain manager."
-                )
-            if key_location == "keychain-unreadable":
-                click.echo(
-                    "Cleared trags-api-key from config.json. This session cannot read the OS keychain, "
-                    "so a keychain copy may survive; re-run this command from an interactive login "
-                    "session to be sure."
-                )
-            else:
-                click.echo("Cleared trags-api-key.")
-            return
-        if key_location == "keychain":
-            click.echo("Set trags-api-key (stored in the OS keychain, not config.json).")
-        elif key_location == "config-file":
-            # Name the step that actually failed rather than assuming read-back:
-            # a backend can be present and readable and still refuse the write.
-            reason = {
-                keychain.PROBE_NO_BACKEND: "No OS keychain backend is available here.",
-                keychain.PROBE_WRITE_REJECTED: "The OS keychain rejected the write.",
-                keychain.PROBE_READBACK_FAILED: "The OS keychain could not be read back in this session.",
-            }.get(
-                _trags_key_keychain_failure(poppy_dir),
-                "The OS keychain could not be used for the key in this session.",
-            )
-            click.echo(
-                f"Set trags-api-key in {poppy_dir / 'config.json'} (plaintext; the file is 0600). "
-                f"{reason} On a headless host, prefer setting "
-                f"{TRAGS_API_KEY_ENV} in the environment over storing the key on disk."
-            )
-        else:
-            # The write went through, but reading the store back says neither
-            # keychain nor file, so do not claim either one holds the key.
-            click.echo(
-                "Set trags-api-key. This session could not confirm where the key was stored; "
-                "run `poppy doctor` from an interactive login session to check."
-            )
-        if os.environ.get(TRAGS_API_KEY_ENV):
-            click.echo(f"Note: {TRAGS_API_KEY_ENV} is set in your environment and overrides the stored key.")
-        if note := waiting_note(poppy_dir, load_config(poppy_dir).trags_api_url):
-            click.echo(note)
+        if had_model_key:
+            if load_config(poppy_dir).consolidate_key_origin is None:
+                _note_dropped_model_key(poppy_dir)
+    if key in STORED_KEYS:
+        _report_stored_key(STORED_KEYS[key], poppy_dir, cleared=value == "")
+        if key == "trags-api-key" and value:
+            if note := waiting_note(poppy_dir, load_config(poppy_dir).trags_api_url):
+                click.echo(note)
         return
     shown = entry.display(parsed) if entry.display is not None else value
     click.echo(f"Set {key} = {shown}")
@@ -1411,9 +1472,11 @@ def ui(host: str, port: int, no_open: bool, allow_remote: bool):
 
 _CONSENT_DISCLOSURE = (
     "\nPoppy can automatically remember decisions and lessons from your sessions so "
-    "they're there next time. Extraction runs through your own coding-agent CLI on "
-    "your existing login, so no new third party sees your conversation. Memories "
-    "stay on your machine unless you turn on sync. Enable automatic capture?"
+    "they're there next time. To do that, it sends parts of each conversation to the "
+    "same AI tool you had it with (Claude Code, Cursor, Codex or Gemini), on your "
+    "existing login. If that tool can't be used, Poppy sends the conversation to "
+    "another model only if you chose one yourself, and otherwise saves nothing. "
+    "Memories stay on your machine unless you turn on sync. Enable automatic capture?"
 )
 
 
@@ -1431,7 +1494,7 @@ def _set_consent(config, *, granted: bool) -> None:
 @cli.group("autocapture", invoke_without_command=True)
 @click.pass_context
 def autocapture_group(ctx: click.Context):
-    """Show or change automatic capture (status | on | off)."""
+    """Show or change automatic capture (status | on | off | model)."""
     if ctx.invoked_subcommand is None:
         ctx.invoke(autocapture_status)
 
@@ -1439,15 +1502,15 @@ def autocapture_group(ctx: click.Context):
 @autocapture_group.command("status")
 @click.option("--project", default=None, help="Project name (auto-detected from the current directory if not set).")
 def autocapture_status(project: str | None):
-    """Show the resolved effect plus project and global consent layers."""
-    from poppy.capture import health, policy
+    """Show the resolved effect, project and consent layers, and where chats may go."""
+    from poppy.capture import backend, health, policy
     from poppy.project import project_from_cwd
 
     project = project or project_from_cwd(os.getcwd())
     poppy_dir = _get_poppy_dir()
     config = load_config(poppy_dir)
     resolved = policy.evaluate(config, project=project)
-    message = policy.status_message(resolved)
+    message = policy.status_message(resolved, cfg=config)
     if resolved is policy.CaptureStatus.WARN_BACKEND_BROKEN:
         backend_health = health.load(poppy_dir)
         message += f" Failure streak: Poppy {backend_health.poppy_version} on {backend_health.last_failure_date}."
@@ -1458,6 +1521,231 @@ def autocapture_status(project: str | None):
     else:
         click.echo("Project: no project detected.")
     click.echo(f"Global consent: {policy.effective_consent(config).value}.")
+    found, missing = [], []
+    for app, tool in backend.APPS.items():
+        (found if backend.own_tool(app) else missing).append(f"{tool.label} (`{tool.cli}`)")
+    click.echo(f"App tools found: {', '.join(found) or 'none'}.")
+    click.echo(f"App tools missing: {', '.join(missing) or 'none'}.")
+    click.echo(_model_choice_text(config))
+
+
+def _model_choice_text(config: PoppyConfig) -> str:
+    """The current model choice, without the key."""
+    from poppy.capture import backend
+
+    chosen = backend.chosen_model(config)
+    if chosen is not None:
+        key = "with a key" if chosen.api_key else "without a key"
+        return f"Chosen model: {chosen.model} at {chosen.receiver}, {key}.\n{_model_use_text(chosen)}"
+    problem = backend.choice_problem(config)
+    if problem:
+        return f"Chosen model: not finished, {problem}. Run `{backend.CHOOSE_COMMAND}` to finish it."
+    return "Chosen model: none. Chats from an app whose own tool is missing are not sent or saved."
+
+
+def _model_use_text(chosen: "ChosenModel") -> str:
+    """Who receives what, and when. Shown before a choice is made and whenever it is listed."""
+    lines = [
+        f"When an app's own tool is missing or fails, Poppy sends parts of that chat to {chosen.receiver}, "
+        "with the saved memories it compares new ones to. "
+        "Conflict checks on memories you save yourself can go there too."
+    ]
+    if chosen.ollama_cloud:
+        lines.append(
+            f"Warning: {chosen.receiver} is on this machine, but Ollama runs {chosen.model} in its cloud, "
+            "so that text leaves this machine."
+        )
+    if not chosen.is_local and chosen.base_url.lower().startswith("http://"):
+        lines.append("Warning: this address uses http, so the text and your key are sent without encryption.")
+    return "\n".join(lines)
+
+
+_LOCAL_MODEL_URL = "http://localhost:11434/v1"
+
+
+def _parse_model_url(value: str) -> str:
+    try:
+        return parse_setting("consolidate-base-url", value.strip())
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
+
+
+def _save_model_choice(config: PoppyConfig, *, url: str, model: str, key: str | None, ask: bool) -> None:
+    """Check a model choice, name who receives the text, and save it.
+
+    ``ask`` is whether there is a person at the terminal to give a missing key
+    and to confirm.
+    """
+    from poppy.capture import backend, policy
+
+    if not url or not model:
+        raise click.UsageError("Give both an address (--url) and a model name (--model).")
+    poppy_dir = config.poppy_dir
+    origin = model_address_origin(url)
+    candidate = copy.copy(config)
+    if key:
+        candidate.consolidate_api_key, candidate.consolidate_key_origin = key, origin
+    chosen, problem = backend.resolve_choice(model, url, candidate)
+    if chosen is None and ask:
+        key = click.prompt(f"Key for {model_address_host(url)}", hide_input=True).strip()
+        if not key:
+            raise click.ClickException("Nothing was saved: no key was given.")
+        candidate.consolidate_api_key, candidate.consolidate_key_origin = key, origin
+        chosen, problem = backend.resolve_choice(model, url, candidate)
+    if chosen is None:
+        raise click.ClickException(f"Nothing was saved: {problem}. Pass the key on standard input with --key-stdin.")
+
+    click.echo(f"Model: {chosen.model} at {chosen.receiver}.")
+    click.echo(_model_use_text(chosen))
+    if os.environ.get(CONSOLIDATE_KEY.env):
+        click.echo(
+            f"The key in {CONSOLIDATE_KEY.env} is set in your environment and will be sent to {chosen.receiver}."
+        )
+    if ask and not click.confirm("Use this model?", default=False):
+        click.echo("Nothing was changed.")
+        return
+
+    drops_key = not key and config.consolidate_key_origin != origin and _has_model_key(config)
+
+    def apply(current: PoppyConfig) -> None:
+        config_key("consolidate-base-url").apply(current, url)
+        current.consolidate_model = model
+        if key:
+            current.consolidate_api_key, current.consolidate_key_origin = key, origin
+
+    update_config(poppy_dir, apply)
+    click.echo("✓ Model saved.")
+    if key:
+        _report_stored_key(CONSOLIDATE_KEY, poppy_dir, cleared=False)
+    elif drops_key:
+        _note_dropped_model_key(poppy_dir)
+    if policy.effective_consent(config) is not policy.Consent.GRANTED:
+        click.echo("Automatic capture is not on yet. Run `poppy autocapture on --global` to turn it on.")
+
+
+_MODEL_ENV = ("POPPY_CONSOLIDATE_MODEL", "POPPY_CONSOLIDATE_BASE_URL")
+
+
+def _model_env_overrides(names: tuple[str, ...] = _MODEL_ENV) -> list[str]:
+    return [name for name in names if os.environ.get(name)]
+
+
+def _refuse_when_env_decides(*names: str) -> None:
+    """Stop before saving an address or key that the environment would override.
+
+    Chats, and the key, would go somewhere other than the place just named.
+    """
+    overrides = _model_env_overrides(names or _MODEL_ENV)
+    if overrides:
+        raise click.ClickException(
+            f"Nothing was changed: {' and '.join(overrides)} in your environment decides where chats go. "
+            "Unset it and run this again."
+        )
+
+
+def _note_model_env_overrides() -> None:
+    for name in _model_env_overrides():
+        click.echo(f"Note: {name} is set in your environment and overrides the saved choice. Unset it to choose here.")
+
+
+def _clear_model_choice(poppy_dir: Path) -> None:
+    from poppy.config import stored_key_location
+
+    had_key = stored_key_location(CONSOLIDATE_KEY, poppy_dir) != "none"
+
+    def clear(current: PoppyConfig) -> None:
+        current.consolidate_model = None
+        current.consolidate_base_url = None
+        current.consolidate_api_key = ""
+        current.consolidate_key_origin = None
+
+    update_config(poppy_dir, clear)
+    click.echo("Removed the saved model choice.")
+    _note_model_env_overrides()
+    click.echo(_model_choice_text(load_config(poppy_dir)))
+    if had_key:
+        _report_stored_key(CONSOLIDATE_KEY, poppy_dir, cleared=True)
+
+
+def _ask_for_model(config: PoppyConfig) -> None:
+    """Let the person at the terminal pick a hosted model, a local one, or none."""
+    from poppy.capture import backend
+
+    has_choice = bool(config.consolidate_model or config.consolidate_base_url)
+    click.echo(
+        "\nWhich model should read a chat when its app's own tool is missing or fails?\n"
+        "  hosted  a model on a company's server, with your own key\n"
+        "  local   a model server on this machine, such as Ollama\n"
+        "  off     no model: those chats are not sent or saved"
+    )
+    kind = click.prompt(
+        "Choose",
+        type=click.Choice(["hosted", "local", "off"], case_sensitive=False),
+        # Pressing Enter must not remove a choice that is already there.
+        default=None if has_choice else "off",
+    )
+    if kind == "off":
+        if has_choice:
+            _clear_model_choice(config.poppy_dir)
+        else:
+            click.echo(f"No model chosen. Run `{backend.CHOOSE_COMMAND}` any time to choose one.")
+        return
+    url = click.prompt(
+        "Address of the server",
+        default=_LOCAL_MODEL_URL if kind == "local" else None,
+        value_proc=_parse_model_url,
+    )
+    model = click.prompt("Name of the model").strip()
+    key = None
+    if kind == "hosted" and backend.resolve_choice(model, url, config)[0]:
+        key = click.prompt(
+            "Key (press Enter to keep the one you have)", hide_input=True, default="", show_default=False
+        )
+    _save_model_choice(config, url=url, model=model, key=(key or "").strip() or None, ask=True)
+
+
+@autocapture_group.command("model")
+@click.option("--url", default=None, help="Address of an OpenAI-compatible server, e.g. http://localhost:11434/v1.")
+@click.option("--model", "model_name", default=None, help="Name of the model on that server.")
+@click.option("--key-stdin", is_flag=True, help="Read the key for that server from standard input.")
+@click.option("--clear", is_flag=True, help="Remove the chosen model and its key.")
+def autocapture_model(url: str | None, model_name: str | None, key_stdin: bool, clear: bool):
+    """Choose the model that reads a chat when its app's own tool is missing or fails.
+
+    Poppy never picks one for you. Without options this asks, or shows the
+    current choice when there is no terminal to ask in. A server on this machine
+    needs no key.
+    """
+    import sys
+
+    poppy_dir = _get_poppy_dir()
+    ask = sys.stdin.isatty()
+    changing = url is not None or model_name is not None or key_stdin
+    if clear:
+        if changing:
+            raise click.UsageError("--clear cannot be combined with other options.")
+        _clear_model_choice(poppy_dir)
+        return
+    config = load_config(poppy_dir)
+    if not changing:
+        click.echo(_model_choice_text(config))
+        _note_model_env_overrides()
+        if ask and not _model_env_overrides():
+            _ask_for_model(config)
+        return
+
+    _refuse_when_env_decides()
+    url = (config.consolidate_base_url or "") if url is None else url.strip()
+    model = (config.consolidate_model or "" if model_name is None else model_name).strip()
+    url = _parse_model_url(url)
+    key = None
+    if key_stdin:
+        # A key typed at a terminal would be shown while typing, so hide it there.
+        key = click.prompt("Key", hide_input=True) if ask else sys.stdin.read()
+        key = key.strip()
+        if not key:
+            raise click.UsageError("--key-stdin was given but standard input was empty.")
+    _save_model_choice(config, url=url, model=model, key=key, ask=ask)
 
 
 def _validate_autocapture_scope(*, is_global: bool, project: str | None) -> None:
@@ -1492,7 +1780,7 @@ def autocapture_on(is_global: bool, project: str | None, yes: bool):
         _set_consent(config, granted=True)
         telemetry.capture_once(poppy_dir, "consent_granted", {"via": "consent_cmd"})
         click.echo("✓ Automatic capture consent granted.")
-        click.echo(policy.status_message(policy.evaluate(config)))
+        click.echo(policy.status_message(policy.evaluate(config), cfg=config))
         return
 
     project = project or project_from_cwd(os.getcwd())
@@ -1579,13 +1867,13 @@ def consent(action: str):
         _set_consent(config, granted=True)
         telemetry.capture_once(_get_poppy_dir(), "consent_granted", {"via": "consent_cmd"})
         click.echo("✓ Automatic capture consent granted.")
-        click.echo(policy.status_message(policy.evaluate(config)))
+        click.echo(policy.status_message(policy.evaluate(config), cfg=config))
     elif action == "disable":
         _set_consent(config, granted=False)
         click.echo("Automatic capture disabled. This choice persists across upgrades.")
     else:
         click.echo(f"Consent: {policy.effective_consent(config).value}")
-        click.echo(policy.status_message(policy.evaluate(config)))
+        click.echo(policy.status_message(policy.evaluate(config), cfg=config))
 
 
 @cli.command("capture", hidden=True)
@@ -1634,7 +1922,7 @@ def capture(action: str, project: str | None):
         status = policy.evaluate(config, project=project)
         state = "off" if config.is_project_disabled(project) else "on"
         click.echo(f"Capture for {scope}: {state}.")
-        click.echo(policy.status_message(status))
+        click.echo(policy.status_message(status, cfg=config))
 
 
 def _maybe_prompt_consent(config, *, assume_yes: bool) -> None:
@@ -1670,6 +1958,27 @@ def _maybe_prompt_consent(config, *, assume_yes: bool) -> None:
     else:
         telemetry.capture_once(_get_poppy_dir(), "consent_pending_shown", {"channel": "setup"})
         click.echo("\nAutomatic capture is pending your consent. Run `poppy autocapture on --global` to turn it on.")
+
+
+def _set_up_capture(app: str, *, assume_yes: bool, hooks: bool = True) -> None:
+    """Ask for consent, then for a model when this app's chats would have nowhere to go.
+
+    ``assume_yes`` agrees to capture only. Which company receives a chat is a
+    separate choice, so it is never answered on the person's behalf.
+    """
+    import sys
+
+    from poppy.capture import backend, policy
+
+    _maybe_prompt_consent(load_config(_get_poppy_dir()), assume_yes=assume_yes)
+    config = load_config(_get_poppy_dir())
+    if not hooks or policy.effective_consent(config) is not policy.Consent.GRANTED:
+        return
+    if backend.own_tool(app) or backend.chosen_model(config):
+        return
+    click.echo(f"\n{backend.saving_off_text(app, config)}")
+    if sys.stdin.isatty() and not assume_yes and not _model_env_overrides():
+        _ask_for_model(config)
 
 
 @cli.group()
@@ -1893,7 +2202,7 @@ def setup_claude_code(hooks: bool, claude_md: bool, yes: bool, daemon_mode: bool
         plugin_installed = False
     if plugin_installed:
         _setup_alongside_claude_code_plugin(claude_dir, claude_md=claude_md, daemon_mode=daemon_mode)
-        _maybe_prompt_consent(load_config(_get_poppy_dir()), assume_yes=yes)
+        _set_up_capture("claude-code", assume_yes=yes)
         return
 
     paths = _install_or_abort(
@@ -1908,7 +2217,7 @@ def setup_claude_code(hooks: bool, claude_md: bool, yes: bool, daemon_mode: bool
 
     # Consent and default-on precedence: ask once on a TTY,
     # otherwise leave pending for the SessionStart notice + `poppy consent`.
-    _maybe_prompt_consent(load_config(_get_poppy_dir()), assume_yes=yes)
+    _set_up_capture("claude-code", assume_yes=yes, hooks=hooks)
 
 
 @setup.command("copilot-cli")
@@ -1954,6 +2263,7 @@ def setup_cursor(hooks: bool, daemon_mode: bool, remove: bool):
                 f"\nCursor hooks are installed at {paths['Cursor hooks']}.\n"
                 "  Capture starts immediately once automatic capture is enabled. No hook trust step is required."
             )
+        _set_up_capture("cursor", assume_yes=False)
 
 
 @setup.command("windsurf")
@@ -1985,6 +2295,7 @@ def setup_codex(hooks: bool, daemon_mode: bool, remove: bool):
             "  Headless `codex exec` silently skips the hooks until they are trusted.\n"
             "  Editing a hook command later changes its hash and requires approval again."
         )
+        _set_up_capture("codex", assume_yes=False)
 
 
 @setup.command("gemini")
