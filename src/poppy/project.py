@@ -111,12 +111,17 @@ def _address(url: str) -> str:
     A remote that is a folder on this computer keeps a leading slash. It means
     nothing on another computer, so sync leaves it out.
     """
-    local = False
-    if "://" in url:
-        url = unquote(url)
-        scheme, _, rest = url.rpartition("://")
-        local = scheme.lower() == "file"
-        path = rest if local else re.split(r"[?#]", rest)[0].partition("/")[2]
+    local = url.lower().startswith("file://")
+    if local:
+        path = url[len("file://") :]
+    elif "://" in url:
+        path = url
+        while "://" in path:
+            # Drop the login and host before decoding: a password can hold an
+            # encoded slash, and decoding it first would leave half of it behind.
+            path = re.split(r"[?#]", path.partition("://")[2])[0].partition("/")[2]
+            if "://" not in path:
+                path = unquote(path)
     elif re.match(r"[^/\\]{2,}:", url):
         path = url.partition(":")[2]
     else:

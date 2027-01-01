@@ -1,10 +1,12 @@
 """Two folders with the same name are two projects when their git addresses differ."""
 
 import json
+import random
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from click.testing import CliRunner
@@ -97,6 +99,16 @@ def _seen(engine, project):
 )
 def test_every_way_to_write_an_address_is_the_same_project(url, address):
     assert _address(url) == address
+
+
+def test_no_part_of_a_password_is_kept():
+    rng = random.Random(0)
+    for _ in range(2000):
+        password = "SECRET".join(rng.choices("/?#@:%&=+ ", k=rng.randint(2, 5)))
+        url = f"https://user:{quote(password, safe='')}@github.com/client-a/api.git"
+        proxied = (f"https://proxy.example/{url}", f"https://proxy.example/{quote(url, safe='')}")
+        for address in map(_address, (url, *proxied)):
+            assert address == "client-a/api", password
 
 
 def test_origin_of_a_worktree_and_of_projects_inside_one_repository(tmp_path, folders):
