@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The last few messages of a session are no longer lost.** Automatic capture skipped up to three messages that were left when a Claude Code or Cursor session, or a Hermes chat it had already read a part of, ended. This can add one request to the extraction model per session.
 - A first sync of more than 120 memories now finishes by itself. Poppy waits when Trags asks it to slow down, instead of stopping until the next saved memory.
 - **Disconnecting from Trags, or turning `auto-sync` off, now also stops a sync that is already running.** Before, it finished with the old key and could still upload memories. The command waits until it has stopped, and says so when it could not confirm that.
+- **A shortened memory no longer ends in half a number, path or name.** Port 54321 could show up as `54…`, which reads as a different port. Hooks and the MCP tools now leave such a word out.
 
 ## [0.4.1] - 2026-11-04
 

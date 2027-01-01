@@ -10,7 +10,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from poppy import __version__
 from poppy.engine.interface import RetrievalEngine
 from poppy.mcp_server.scope import project_from_context
-from poppy.models import MEMORY_TYPES, Filters, renderable_memory_fields
+from poppy.models import MEMORY_TYPES, Filters, renderable_memory_fields, shorten
 from poppy.paths import ensure_poppy_dir
 from poppy.project import in_current_project
 from poppy.runtime import get_engine
@@ -53,12 +53,6 @@ def _clamp_limit(limit: int) -> int:
     if limit < 1:
         return 1
     return min(limit, MAX_RECALL_LIMIT)
-
-
-def _truncate_content(content: str, budget: int = CONTEXT_CONTENT_BUDGET) -> str:
-    if len(content) > budget:
-        return content[: budget - 1].rstrip() + "…"
-    return content
 
 
 def _parameter_error(exc: ValueError) -> str:
@@ -335,7 +329,7 @@ class PoppyMcpServer:
                 {
                     "id": r.memory.id,
                     "type": r.memory.memory_type,
-                    "snippet": r.memory.content[:120],
+                    "snippet": shorten(r.memory.content, 120),
                     "score": round(r.score, 3),
                     "created_at": r.memory.created_at.isoformat(),
                 }
@@ -413,7 +407,7 @@ class PoppyMcpServer:
         lines = []
         for m in memories:
             memory_type, content = renderable_memory_fields(m.memory_type, m.content)
-            lines.append(f"- [{memory_type}] {_truncate_content(content)}")
+            lines.append(f"- [{memory_type}] {shorten(content, CONTEXT_CONTENT_BUDGET)}")
         return {"context": "\n".join(lines)}
 
 

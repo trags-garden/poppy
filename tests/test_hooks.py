@@ -236,6 +236,23 @@ def test_render_session_memories_truncates_each_memory():
     assert len(line) <= len("- [fact] ") + _SESSION_START_MEMORY_CHARS + 1
 
 
+@pytest.mark.parametrize(
+    "token",
+    ["54321", "src/poppy/cli/hooks.py", "max_retry_count", "v1.24.3", "[REDACTED]", "https://example.com/a?b=12"],
+)
+def test_render_session_memories_shows_a_value_whole_or_not_at_all(token):
+    from poppy.cli.hooks import _SESSION_START_MEMORY_CHARS, _render_session_memories
+
+    for length in range(_SESSION_START_MEMORY_CHARS - len(token) - 3, _SESSION_START_MEMORY_CHARS + 3):
+        before = ("word " * 100)[:length].rsplit(" ", 1)[0].ljust(length, "-")
+        text = f"{before} {token} and some more text after it"
+        block = _render_session_memories([_mem(text)], project="proj")
+        shown = block.splitlines()[1].removeprefix("- [fact] ")
+        assert len(shown) <= _SESSION_START_MEMORY_CHARS
+        assert shown.endswith("…")
+        assert set(shown.removesuffix("…").split()) <= set(text.split())
+
+
 def test_render_session_memories_stays_under_budget_and_marks_omissions():
     from poppy.cli.hooks import _SESSION_START_BLOCK_BUDGET, _render_session_memories
 
