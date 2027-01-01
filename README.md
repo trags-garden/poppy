@@ -457,7 +457,7 @@ wait, and `poppy doctor` reports missing or outdated embeddings.
 | `poppy setup trags` | `--all`, `--leave-out NAME`, `--leave-out-no-project`, `--api-url` | Choose what to sync, connect this machine to Trags, and start the first sync. |
 | `poppy sync choose` | `--all`, `--leave-out NAME`, `--leave-out-no-project` | Ask the setup question again, without connecting again. |
 | `poppy sync projects` | | List projects, how many memories each has, and whether they sync. |
-| `poppy sync leave-out` | `--project`, `--no-project` | Keep a project on this machine only (the one you are in by default). |
+| `poppy sync leave-out` | `--project`, `--no-project`, `--remove-from-trags` | Keep a project on this machine only (the one you are in by default). |
 | `poppy sync include` | `--project`, `--no-project` | Sync a left-out project again. |
 | `poppy sync push` | `--dry-run` | Send local memories + tombstones to Trags. |
 | `poppy sync pull` | `--dry-run` | Apply Trags rows newer than the last pull watermark. |
@@ -645,13 +645,17 @@ To change your mind later, run `poppy sync leave-out` or `poppy sync include` in
 the project, and `poppy sync projects` to see the list. For a left-out project:
 
 - New memories and edits stay on this machine, and changes on Trags don't come in.
-- What is already on Trags stays there. You can delete it on trags.ai, and this
-  machine keeps its copies.
+- Poppy offers to remove what this machine already synced from Trags
+  (`--remove-from-trags` without a terminal). This machine keeps its copies. Your
+  other synced machines lose theirs, which stay in Trash for 7 days, and Trags
+  wipes the text after 7 days. If you say no, it stays on Trags.
 - Forgetting a memory that Trags already has still deletes it there. Poppy sends
   only its id, without the text.
-- Each machine has its own list, so leave the project out on your other machines
-  too.
-- Including it again sends and fetches everything that was missed.
+- Each machine has its own list. Another machine that still syncs the project
+  keeps sending its own memories to Trags, so leave it out there too.
+- Including it again sends and fetches everything that was missed, and puts back
+  what you removed from Trags. What was forgotten on Trags or another machine in
+  the meantime moves to Trash here.
 
 Poppy 0.4.1 and older don't know this list. If you go back to one of them, it
 forgets the list and uploads every project.

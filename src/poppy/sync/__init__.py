@@ -32,10 +32,11 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from poppy.db import write_gate
@@ -1250,6 +1251,11 @@ def pull(
 
     candidates.sort(key=lambda c: c[0])
 
+    # Taken off this remote by `poppy sync leave-out`, and not seen back since.
+    removed_here = tombstones.removals(client.base_url)
+    settled_removals: set[str] = set()
+    put_back_projects: set[str] = set()
+
     for iso, row, incoming in candidates:
         # ONE gate per row, around the WHOLE read-decide-write sequence. Every
         # test below reads local state that another process can change: a
@@ -1263,6 +1269,9 @@ def pull(
             # Where the memory is filed here counts as well as what the row says:
             # it can have been moved to a left-out project on this machine.
             local = engine.get(incoming.id)
+            # Read again for each row: `leave-out` can have removed the project
+            # from the remote since this pull began, and that must not reach here.
+            left_out = sync_choice.read(poppy_dir).left_out_keys()
             keys = {sync_choice.project_key(m.project) for m in (incoming, local) if m is not None}
             if keys & left_out:
                 # Known to be there, so forgetting it here still reaches the server.
@@ -1272,6 +1281,22 @@ def pull(
                 continue
             if owed and watermark and iso < utc_iso(watermark) and "*" not in owed and not keys & owed.keys():
                 continue
+            if incoming.id in removed_here:
+                settled_removals.add(incoming.id)
+                deleted_at = deletion_time(row) if is_tombstone(row) else None
+                if deleted_at is not None and row.get("superseded_by") is None and local is not None:
+                    # The remote calls it forgotten only because its project was
+                    # left out here. It is included again, so it goes back up. The
+                    # restore must be later than the remote's own clock.
+                    put_back_projects.add(sync_choice.project_key(local.project))
+                    if not dry_run:
+                        tombstones.note_restore(
+                            incoming.id, max(datetime.now(timezone.utc), deleted_at + timedelta(microseconds=1))
+                        )
+                    known_ids.add(incoming.id)
+                    if not watermark_locked:
+                        new_watermark = latest_iso(new_watermark, iso)
+                    continue
             outcome = _apply_pulled_row(
                 engine,
                 tombstones,
@@ -1307,8 +1332,12 @@ def pull(
         tombstones.note_remote_memories(known_ids, client.base_url)
         tombstones.mark_sent(seen_deletions, client.base_url)
 
+        put_back = {key: uuid.uuid4().hex for key in put_back_projects}
+
         def _persist(r: RemoteState) -> None:
             r.last_pulled_at = new_watermark
+            # They are older than the push watermark.
+            r.owed_push.update(put_back)
             if errors == 0:
                 for key, token in owed.items():
                     if r.owed_pull.get(key) == token:
@@ -1336,6 +1365,8 @@ def pull(
                         r.error_gens.pop(kind, None)
 
         mutate_remote(poppy_dir, client.base_url, _persist)
+        tombstones.clear_removals(settled_removals, client.base_url)
+        remote.owed_push.update(put_back)
         # Callers may reuse their state object for a following push. Publish the
         # evidence only after its durable save; a failed save can only cost retries.
         for mid in known_ids:

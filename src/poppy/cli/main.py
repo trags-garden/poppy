@@ -12,7 +12,15 @@ from click.core import ParameterSource
 
 from poppy import __version__, telemetry, update_check
 from poppy.cli.sync_choice import COMMANDS as SYNC_CHOICE_COMMANDS
-from poppy.cli.sync_choice import choice_options, decide, start_sync, waiting_note
+from poppy.cli.sync_choice import (
+    choice_options,
+    decide,
+    left_out_keys,
+    offer_newly_left_out,
+    print_wait,
+    start_sync,
+    waiting_note,
+)
 from poppy.config import (
     CONSOLIDATE_KEY,
     STORED_KEYS,
@@ -2459,8 +2467,10 @@ def setup_trags(api_url: str | None, everything: bool, leave_out: tuple[str, ...
         command="poppy setup trags",
         keep_answer=True,
     )
+    before = left_out_keys(poppy_dir)
     run_device_code_flow(api_url, choice=answer)
     _record_agent_setup("trags")
+    offer_newly_left_out(poppy_dir, before, answer)
     start_sync(poppy_dir, answer, rows)
 
 
@@ -2677,10 +2687,6 @@ def _fail_if_uploads_wait(res, url: str) -> None:
         raise click.exceptions.Exit(1)
 
 
-def _print_wait(seconds: float, sent: int, total: int) -> None:
-    click.echo(f"  Trags asked to slow down. {sent} of {total} sent, continuing in {seconds:.0f} s.", err=True)
-
-
 def _print_pull(res) -> None:
     click.echo(
         f"  pull: {res.applied_live} live, {res.applied_tombstones} tombstones, "
@@ -2711,7 +2717,7 @@ def sync_push(dry_run: bool):
                 state=state,
                 poppy_dir=_get_poppy_dir(),
                 dry_run=dry_run,
-                on_wait=_print_wait,
+                on_wait=print_wait,
             )
         _print_push(res)
         if not dry_run:
@@ -2813,7 +2819,7 @@ def sync_run(dry_run: bool):
                 client=client,
                 poppy_dir=_get_poppy_dir(),
                 dry_run=dry_run,
-                on_wait=_print_wait,
+                on_wait=print_wait,
             )
         _print_pull(res.pull)
         _print_push(res.push)

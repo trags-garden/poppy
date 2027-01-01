@@ -63,8 +63,17 @@ class Server:
             raise TragsRateLimitError("slow down", retry_after=30)
         self.writes += 1
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return None
+
     def upsert(self, row: dict):
         self._count()
+        old = self.rows.get(row["id"])
+        if old and old["deleted_at"] and not (row["restored_at"] and row["restored_at"] > old["deleted_at"]):
+            return old, False  # Forgotten, and nobody restored it since.
         self.upserts.append(row)
         self.rows[row["id"]] = {k: v for k, v in row.items() if k != "restored_at"}
         self.on_upsert(row)
@@ -285,6 +294,122 @@ def test_leaving_out_a_project_stops_a_running_upload(device, server):
     assert len(server.rows) == 4
 
 
+# --- Removing a left-out project from Trags ----------------------------------
+
+
+@pytest.fixture
+def synced(device, server, monkeypatch):
+    """Two client memories and one other are on Trags, and the CLI talks to the fake server."""
+    url = load_config(device.dir).trags_api_url
+    server.base_url = url
+    monkeypatch.setenv("POPPY_TRAGS_API_KEY", "usr_x")
+    monkeypatch.setattr(poppy.sync, "TragsClient", lambda **_: server)
+    device.add("a1", "client-acme")
+    device.add("a2", "client-acme", minutes=1)
+    device.add("p1", "poppy", minutes=2)
+    sync_choice.save_answer(device.dir, url, SyncChoice())
+    device.sync()
+    server.rows["theirs"] = poppy.sync.memory_to_wire(memory("theirs", "client-acme", 3))
+    server.upserts.clear()
+    return device
+
+
+def leave_out(*options, typed=None, monkeypatch=None):
+    return run("sync", "leave-out", "--project", "client-acme", *options, typed=typed, monkeypatch=monkeypatch)
+
+
+def test_removing_from_trags_keeps_the_copies_here(synced, server, tmp_path, monkeypatch):
+    other = Device(tmp_path / "b", server)
+    other.sync()
+    assert other.engine.get("a1") is not None
+
+    result = leave_out(typed="y\n", monkeypatch=monkeypatch)
+    assert result.exit_code == 0, result.output
+    assert "2 memories from client-acme are already on Trags" in result.output
+    assert "Your other synced machines lose" in result.output
+    # Not the one from another machine, which this one holds no copy of.
+    assert server.deletes == ["a1", "a2"]
+
+    synced.sync()
+    assert synced.engine.get("a1").content == "text of a1"
+    other.sync()
+    assert other.engine.get("a1") is None and other.trash.get("a1") is not None
+
+
+@pytest.mark.parametrize(("typed", "expected"), [("\n", "They stay on Trags"), (None, "--remove-from-trags")])
+def test_nothing_is_removed_without_a_yes(synced, server, monkeypatch, typed, expected):
+    result = leave_out(typed=typed, monkeypatch=monkeypatch)
+    assert result.exit_code == 0
+    assert expected in result.output
+    assert server.deletes == []
+
+
+def test_choosing_again_offers_it_for_newly_left_out_projects(synced, server, monkeypatch):
+    assert run("sync", "choose", typed="1\ny\n", monkeypatch=monkeypatch).exit_code == 0
+    assert server.deletes == ["a1", "a2"]
+    assert "Remove them" not in run("sync", "choose", typed="\n", monkeypatch=monkeypatch).output
+
+
+def test_a_removal_that_stopped_halfway_can_be_run_again(synced, server, monkeypatch):
+    server.per_minute, server.writes = 1, 0
+    monkeypatch.setattr(poppy.sync.time, "sleep", lambda _s: None)
+    result = leave_out("--remove-from-trags")
+    assert result.exit_code == 1 and "--remove-from-trags" in result.output
+    server.per_minute = None
+    assert "Removed 1 memory" in leave_out("--remove-from-trags").output
+    assert "None of" in leave_out("--remove-from-trags").output
+
+
+def test_a_pull_already_running_keeps_the_copies_here(synced, server, monkeypatch):
+    fetch = server.iter_all_since
+
+    def leave_out_during_fetch(updated_since=None):
+        monkeypatch.setattr(server, "iter_all_since", fetch)
+        leave_out("--remove-from-trags")
+        yield from fetch(updated_since)
+
+    monkeypatch.setattr(server, "iter_all_since", leave_out_during_fetch)
+    synced.sync()
+    assert server.deletes == ["a1", "a2"]
+    assert synced.engine.get("a1") is not None
+    assert server.rows["a1"]["deleted_at"]
+
+
+@pytest.mark.parametrize("push_first", [False, True])
+def test_including_a_removed_project_puts_it_back(synced, server, push_first):
+    leave_out("--remove-from-trags")
+    synced.sync()
+    # Trags's clock runs ahead, and the text there is wiped by now.
+    ahead = (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat()
+    server.rows["a1"].update(deleted_at=ahead, updated_at=ahead, content="")
+    assert run("sync", "include", "--project", "client-acme").exit_code == 0
+    if push_first:
+        poppy.sync.push(
+            engine=synced.engine, tombstones=synced.trash, client=server, state=load(synced.dir), poppy_dir=synced.dir
+        )
+    synced.sync()
+    for memory_id in ("a1", "a2"):
+        assert synced.engine.get(memory_id).content == f"text of {memory_id}"
+        assert server.rows[memory_id]["deleted_at"] is None
+        assert server.rows[memory_id]["content"] == f"text of {memory_id}"
+
+    # From here on a forget on Trags counts again.
+    assert synced.trash.removals(server.base_url) == set()
+    later = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+    server.rows["a2"].update(deleted_at=later, updated_at=later)
+    synced.sync()
+    assert synced.engine.get("a2") is None
+
+
+def test_what_was_forgotten_elsewhere_meanwhile_stays_forgotten(synced, server):
+    leave_out()
+    server.delete("a1")
+    run("sync", "include", "--project", "client-acme")
+    synced.sync()
+    assert synced.engine.get("a1") is None
+    assert synced.trash.get("a1") is not None
+
+
 # --- A large first sync -------------------------------------------------------
 
 
@@ -488,12 +613,11 @@ def test_manual_push_says_that_uploads_wait(projects, server, monkeypatch):
 def test_leave_out_and_include_commands(projects, tmp_path, monkeypatch):
     url = load_config(projects.dir).trags_api_url
     sync_choice.save_answer(projects.dir, url, SyncChoice())
-    projects.trash.note_remote_memories({"a1"}, url)
     folder = tmp_path / "client-acme"
     (folder / ".git").mkdir(parents=True)
     monkeypatch.chdir(folder)
 
-    assert "1 of its 2 memories is already on Trags" in run("sync", "leave-out").output
+    assert "client-acme no longer syncs" in run("sync", "leave-out").output
     assert run("sync", "leave-out", "--no-project").exit_code == 0
     listed = run("sync", "projects").output
     assert [line.split()[-1] for line in listed.splitlines()] == ["out", "syncs", "out"]

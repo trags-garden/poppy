@@ -68,6 +68,14 @@ CREATE TABLE IF NOT EXISTS sync_restores (
     id TEXT PRIMARY KEY,
     restored_at TEXT NOT NULL
 );
+
+-- Memories taken off a server because their project was left out of sync, while
+-- this machine kept its copies. Lets sync put them back if it is included again.
+CREATE TABLE IF NOT EXISTS sync_removals (
+    id TEXT NOT NULL,
+    remote_url TEXT NOT NULL,
+    PRIMARY KEY (id, remote_url)
+);
 """
 
 # Any local write of a memory ID (a restore pulled from another device, an
@@ -354,6 +362,28 @@ class TombstoneStore:
         with self._lock:
             row = self._conn.execute("SELECT restored_at FROM sync_restores WHERE id = ?", (memory_id,)).fetchone()
         return datetime.fromisoformat(row["restored_at"]) if row else None
+
+    def note_removal(self, memory_id: str, remote_url: str) -> None:
+        """Record that this memory leaves the remote but stays here."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO sync_removals (id, remote_url) VALUES (?, ?)",
+                (memory_id, remote_url.rstrip("/")),
+            )
+
+    def removals(self, remote_url: str) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute("SELECT id FROM sync_removals WHERE remote_url = ?", (remote_url.rstrip("/"),))
+            return {row["id"] for row in rows}
+
+    def clear_removals(self, memory_ids: set[str], remote_url: str) -> None:
+        if not memory_ids:
+            return
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "DELETE FROM sync_removals WHERE id = ? AND remote_url = ?",
+                [(mid, remote_url.rstrip("/")) for mid in memory_ids],
+            )
 
     def known_ids(self, remote_url: str) -> set[str]:
         """IDs this remote is known to hold, independent of local edits/deletes."""

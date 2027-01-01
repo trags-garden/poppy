@@ -5,6 +5,7 @@ commands that change the answer. What the answer means is in ``poppy/sync/choice
 from __future__ import annotations
 
 import os
+import shlex
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -20,6 +21,7 @@ from poppy.runtime import get_engine, get_poppy_dir
 if TYPE_CHECKING:
     from poppy.sync.choice import ProjectCount, SyncChoice
 
+NO_PROJECT = "(no project)"
 DISCLOSURE = (
     "Sync sends your memories to Trags, so you can use them on other machines\n"
     "and in the Claude app. They are stored on Trags, and Trags can read them."
@@ -180,6 +182,88 @@ def start_sync(poppy_dir: Path, answer: SyncChoice, rows: list[ProjectCount]) ->
         click.echo("  Try: poppy sync run")
 
 
+def _count_text(count: int) -> str:
+    return f"{count} {'memory' if count == 1 else 'memories'}"
+
+
+def left_out_keys(poppy_dir: Path) -> set[str]:
+    """The projects left out now. Empty when the list is damaged."""
+    from poppy.sync import choice as sync_choice
+
+    try:
+        return sync_choice.read(poppy_dir).left_out_keys()
+    except sync_choice.SyncChoiceError:
+        return set()
+
+
+def offer_removal(poppy_dir: Path, keys: set[str], label: str, *, remove: bool = False) -> None:
+    """Say what a newly left-out project still has on Trags, and offer to remove it.
+
+    Removing reaches the person's other machines, so it needs a yes here or
+    ``remove``, which stands for --remove-from-trags.
+    """
+    from poppy.config import resolve_trags_api_key
+    from poppy.sync import TragsClient, TragsError, removal
+    from poppy.tombstones import TombstoneStore
+
+    here = removal.ids_here(get_engine(poppy_dir), keys)
+    config = load_config(poppy_dir)
+    api_key = resolve_trags_api_key(config)
+    if not here or not api_key:
+        if remove and here:
+            raise click.ClickException("Nothing was removed from Trags: no Trags API key is set.")
+        return
+    command = f"poppy sync leave-out --project {shlex.quote(label)} --remove-from-trags"
+    if label == NO_PROJECT:
+        command = "poppy sync leave-out --no-project --remove-from-trags"
+    elif ", " in label:
+        command = "poppy sync leave-out --project NAME --remove-from-trags"
+    tombstones = TombstoneStore(poppy_dir / "memories.db")
+    with TragsClient(base_url=config.trags_api_url, api_key=api_key) as client:
+        try:
+            there = removal.still_on_server(client, here)
+            if not there:
+                if remove:
+                    click.echo(f"None of this machine's memories from {label} are on Trags.")
+                return
+            count = _count_text(len(there))
+            click.echo(f"\n{count} from {label} {'is' if len(there) == 1 else 'are'} already on Trags.")
+            click.echo(
+                "If you remove them there, this machine keeps its copies. Your other synced machines lose\n"
+                "theirs: they move to Trash and can be restored for 7 days. Trags wipes the text after 7 days."
+            )
+            if not remove:
+                if not _interactive():
+                    click.echo(f"To remove them, run: {command}")
+                    return
+                if not click.confirm("Remove them from Trags?", default=False):
+                    click.echo(f"They stay on Trags. To remove them later, run: {command}")
+                    return
+            removal.remove(there, tombstones, client, on_wait=print_wait)
+        except TragsError as exc:
+            message = f"Could not reach or finish on Trags: {exc}\nTo remove what is still there, run: {command}"
+            if remove:
+                raise click.ClickException(message) from exc
+            click.echo(message, err=True)
+            return
+    click.echo(f"Removed {count} from Trags. This machine keeps its copies.")
+
+
+def offer_newly_left_out(poppy_dir: Path, before: set[str], answer: SyncChoice) -> None:
+    from poppy.sync.choice import project_key
+
+    new = [label for label in answer.left_out if project_key(label) not in before]
+    if answer.no_project and "" not in before:
+        new.append(NO_PROJECT)
+    keys = {"" if label == NO_PROJECT else project_key(label) for label in new}
+    if keys:
+        offer_removal(poppy_dir, keys, ", ".join(new))
+
+
+def print_wait(seconds: float, done: int, total: int) -> None:
+    click.echo(f"  Trags asked to slow down. {done} of {total} sent, continuing in {seconds:.0f} s.", err=True)
+
+
 def waiting_note(poppy_dir: Path, url: str) -> str | None:
     """Why nothing is uploaded, when that is because nobody has answered."""
     from poppy.sync import choice as sync_choice
@@ -208,8 +292,10 @@ def choose(everything: bool, leave_out: tuple[str, ...], leave_out_no_project: b
         leave_out_no_project=leave_out_no_project,
         command="poppy sync choose",
     )
+    before = left_out_keys(poppy_dir)
     sync_choice.save_answer(poppy_dir, url, answer)
     click.echo("Saved.")
+    offer_newly_left_out(poppy_dir, before, answer)
     start_sync(poppy_dir, answer, rows)
 
 
@@ -261,15 +347,14 @@ _no_project_option = click.option("--no-project", is_flag=True, help="The memori
 @click.command("leave-out")
 @_project_option
 @_no_project_option
-def leave_out_command(project: str | None, no_project: bool):
+@click.option("--remove-from-trags", is_flag=True, help="Also remove what this machine already synced, without asking.")
+def leave_out_command(project: str | None, no_project: bool, remove_from_trags: bool):
     """Keep a project on this machine only."""
     from poppy.sync import choice as sync_choice
     from poppy.sync.choice import project_key
-    from poppy.tombstones import TombstoneStore
 
     names, label = _target(project, no_project)
     poppy_dir = get_poppy_dir()
-    url = load_config(poppy_dir).trags_api_url
     sync_choice.leave_out(poppy_dir, names, no_project=no_project)
 
     keys = {project_key(name) for name in names} or {""}
@@ -278,13 +363,11 @@ def leave_out_command(project: str | None, no_project: bool):
     click.echo(f"{label} no longer syncs on this machine. Changes stay here, and changes on Trags don't come in.")
     if not here:
         click.echo("No memories on this machine are filed under that name yet.")
-    there = len(here & TombstoneStore(poppy_dir / "memories.db").known_ids(url))
-    if there:
-        click.echo(
-            f"{there} of its {len(here)} memories {'is' if there == 1 else 'are'} already on Trags and stay there. "
-            "You can delete them on trags.ai. This machine keeps its copies."
-        )
-    click.echo("Your other machines have their own list. Undo with `poppy sync include`.")
+    click.echo(
+        "A machine that still syncs it keeps sending its own memories, so leave it out there too. "
+        "Undo with `poppy sync include`."
+    )
+    offer_removal(poppy_dir, keys, label, remove=remove_from_trags)
 
 
 @click.command("include")
@@ -301,7 +384,8 @@ def include_command(project: str | None, no_project: bool):
     if not sync_choice.include(poppy_dir, url, names, no_project=no_project):
         click.echo(f"{label} was not left out.")
         return
-    click.echo(f"{label} syncs again. What you forgot on Trags in the meantime moves to Trash here.")
+    click.echo(f"{label} syncs again. Memories you removed from Trags when you left it out go back.")
+    click.echo("What was forgotten on Trags or another machine in the meantime moves to Trash here.")
     if note := waiting_note(poppy_dir, url):
         click.echo(note)
     elif not trigger(poppy_dir):
