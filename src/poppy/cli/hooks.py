@@ -341,6 +341,12 @@ def session_start():
         project = project_from_cwd(cwd)
         poppy_dir = get_poppy_dir()
 
+        # In the background: the session does not wait for the network, so what
+        # arrives can be searched shortly after but may miss the list below.
+        from poppy.sync.auto import trigger_at_session_start
+
+        trigger_at_session_start(poppy_dir)
+
         # Watermark reset is host-aware. Claude Code and Cursor reset on every SessionStart
         # (unchanged from origin/main). Codex appends to one rollout across
         # resumes under the same session id, so resetting mid-stream would

@@ -1,4 +1,4 @@
-"""Auto-sync: run a bidirectional `pull-then-push` after every local write.
+"""Auto-sync: a bidirectional `pull-then-push` after every local write and at session start.
 
 Design:
 
@@ -8,6 +8,10 @@ Design:
       3. Spawn a detached worker (`poppy sync _auto-worker`) and return.
          If a worker is already running it'll see the pending flag on
          its next loop iteration; if not, the new worker picks it up.
+
+  trigger_at_session_start(...)  — the same, for a session that just opened, so
+      changes made on another device arrive without a local write. Sessions
+      opened together share one sync.
 
   run_worker(poppy_dir)          — invoked by the hidden CLI subcommand.
       1. Non-blocking flock on ~/.poppy/sync.lock. If held, exit (another
@@ -41,6 +45,7 @@ from poppy.paths import ensure_poppy_dir
 
 PENDING_FILENAME = "sync.pending"
 LOCK_FILENAME = "sync.lock"
+SESSION_START_FILENAME = "sync.session-start"
 LOG_FILENAME = "sync-worker.log"
 # Subprocess stdout/stderr (model-load chatter, tracebacks) goes here so the
 # structured LOG_FILENAME stays parseable. Capped at MAX_RAW_LOG_BYTES.
@@ -51,6 +56,9 @@ MAX_HANDOFF_PASSES = 32
 # Coalesce bursts of writes. Long enough to absorb a consolidate() that
 # inserts ~10 facts back-to-back, short enough to feel "automatic".
 DEBOUNCE_S = float(os.environ.get("POPPY_AUTOSYNC_DEBOUNCE", "1.0"))
+
+# Sessions opened within this many seconds of each other share one sync.
+SESSION_START_INTERVAL_S = 30.0
 
 
 def _is_enabled(poppy_dir: Path) -> bool:
@@ -139,6 +147,32 @@ def trigger(poppy_dir: Path, *, _spawn=None) -> bool:
         _touch_pending(poppy_dir)
         spawn(poppy_dir)
         return True
+    except Exception:
+        return False
+
+
+def trigger_at_session_start(poppy_dir: Path, *, _spawn=None) -> bool:
+    """``trigger``, unless another session did this moments ago. Never raises.
+
+    The pending flag alone does not cover that: a worker clears it before its
+    round, so the next session would set it again and cause a second round.
+    """
+    try:
+        if not _is_enabled(poppy_dir):
+            return False
+        ensure_poppy_dir(poppy_dir)
+        with open(poppy_dir / SESSION_START_FILENAME, "a+") as stamp:
+            # Held only for the check, so a session that finds it taken was opened
+            # at the same moment as the one that is starting the sync.
+            fcntl.flock(stamp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stamp.seek(0)
+            last = stamp.read().strip()
+            # A time in the future comes from a clock that was set back since.
+            if last and 0 <= time.time() - float(last) < SESSION_START_INTERVAL_S:
+                return False
+            stamp.truncate(0)
+            stamp.write(str(time.time()))
+        return trigger(poppy_dir, _spawn=_spawn)
     except Exception:
         return False
 
