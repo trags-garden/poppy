@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from urllib.parse import unquote
 
 # Markers that indicate a project root, in priority order. CLAUDE.md / AGENTS.md
 # beat package files because the user authored them deliberately; package files
@@ -112,6 +113,7 @@ def _address(url: str) -> str:
     """
     local = False
     if "://" in url:
+        url = unquote(url)
         scheme, _, rest = url.rpartition("://")
         local = scheme.lower() == "file"
         path = rest if local else re.split(r"[?#]", rest)[0].partition("/")[2]
@@ -121,7 +123,7 @@ def _address(url: str) -> str:
         local, path = True, url
     if not local:
         # What is left of a proxied URL can still hold "user:token@host/".
-        path = re.sub(r"^.*@[^/]*/?", "", path)
+        path = re.sub(r"^.*[^/@]@[^/]+/", "", path)
     path = path.strip("/").removesuffix(".git").lower()
     return f"/{path}" if local and path else path
 

@@ -85,6 +85,8 @@ def _seen(engine, project):
         ("https://proxy.example/https://user:token@github.com/client-a/api.git", "client-a/api"),
         ("https://proxy.example/user:token@github.com/client-a/api.git", "client-a/api"),
         ("https://proxy.example/https:/user:token@github.com/client-a/api", "client-a/api"),
+        ("https://proxy.example/https%3A%2F%2Fuser%3Atoken%40github.com%2Fclient-a%2Fapi", "client-a/api"),
+        ("https://git.example/@client-a/api.git", "@client-a/api"),
         ("https://github.com/client-a/api.git?private_token=token#main", "client-a/api"),
         ("ssh://git@github.com:22/client-a/api.git", "client-a/api"),
         ("file:///srv/git/api.git", "/srv/git/api"),

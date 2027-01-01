@@ -383,7 +383,7 @@ class TombstoneStore:
                 (memory.id, memory.project),
             ).fetchone()
         # Never the shape of an address, but it could be a login.
-        return row["origin"] if row and not re.search(r"[@:?]", row["origin"].partition("#")[0]) else None
+        return row["origin"] if row and not re.search(r"[@:?%]", row["origin"].partition("#")[0]) else None
 
     def note_removal(self, memory_id: str, remote_url: str) -> None:
         """Record that this memory leaves the remote but stays here."""
