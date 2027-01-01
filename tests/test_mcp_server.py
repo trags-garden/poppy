@@ -8,6 +8,7 @@ import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from poppy import __version__
+from poppy.engine.seed import SeedEngine
 from poppy.mcp_server.assembly import assemble_recall_context, lifecycle_markers
 from poppy.mcp_server.server import PoppyMcpServer, create_mcp_server
 from poppy.models import Memory, Source
@@ -962,3 +963,74 @@ async def test_recall_seed_ignores_semantic_floor(fast_server, floor, configured
 
     assert [m["id"] for m in recalled["memories"]] == [memory.id]
     assert [m["id"] for m in index["results"]] == [memory.id]
+
+
+SEARCH_TOOLS = [("recall", {"query": "database"}), ("recall_index", {"query": "database"}), ("context", {})]
+
+
+def _save_for_two_clients(engine):
+    now = _dt.datetime.now(_dt.UTC)
+    for project in ("client-a", "client-b", None):
+        engine.ingest(
+            Memory(
+                id=f"mem_{project}",
+                content=f"database note of {project}",
+                memory_type="decision",
+                source=Source(type="test", session_id=None, timestamp=now),
+                project=project,
+                related_to=[],
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+
+async def _call(server, tool, arguments):
+    async with create_connected_server_and_client_session(server) as session:
+        result = await session.call_tool(tool, arguments)
+    assert result.isError is False
+    return result.content[0].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool, arguments", SEARCH_TOOLS)
+async def test_search_stays_in_the_current_project_unless_asked_for_more(tmp_path, tool, arguments):
+    engine = SeedEngine(tmp_path / "memories.db")
+    _save_for_two_clients(engine)
+    server = create_mcp_server(poppy_dir=tmp_path, engine=engine, current_projects=("client-b",))
+
+    text = await _call(server, tool, arguments)
+    assert "note of client-b" in text and "note of None" in text
+    assert "client-a" not in text
+
+    everything = await _call(server, tool, {**arguments, "all_projects": True})
+    assert "note of client-a" in everything and "note of client-b" in everything
+
+    named = await _call(server, tool, {**arguments, "project": "client-a"})
+    assert "note of client-a" in named and "client-b" not in named
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool, arguments", SEARCH_TOOLS)
+async def test_search_covers_everything_when_the_project_is_unknown(tmp_path, monkeypatch, tool, arguments):
+    """An app may start the server in a folder of its own, so that folder is not used."""
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "pyproject.toml").touch()
+    monkeypatch.chdir(tmp_path / "app")
+    engine = SeedEngine(tmp_path / "memories.db")
+    _save_for_two_clients(engine)
+
+    text = await _call(create_mcp_server(poppy_dir=tmp_path, engine=engine), tool, arguments)
+
+    assert "note of client-a" in text and "note of client-b" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool, arguments", SEARCH_TOOLS)
+async def test_an_empty_search_says_how_to_look_in_other_projects(tmp_path, tool, arguments):
+    engine = SeedEngine(tmp_path / "memories.db")
+    server = create_mcp_server(poppy_dir=tmp_path, engine=engine, current_projects=("client-b",))
+
+    text = await _call(server, tool, arguments)
+
+    assert "'client-b'" in text and "all_projects" in text

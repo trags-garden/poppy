@@ -527,13 +527,20 @@ The MCP server (`poppy serve`) exposes these tools:
 | Tool | What it does |
 |---|---|
 | `remember` | Store a memory (optional `memory_type`, `project`, `related_to`, `ttl`/`expires_at`, `supersedes`, `check_conflicts`, `auto_supersede`). |
-| `recall` | Search memories by natural-language query, with optional `project`, `memory_type`, `since`, and `limit` (default 10). Returns full content. |
-| `recall_index` | First pass of a two-stage recall: returns only IDs and snippets for a query (`limit` default 20). |
+| `recall` | Search memories by natural-language query, with optional `project`, `memory_type`, `since`, `limit` (default 10), and `all_projects`. Returns full content. |
+| `recall_index` | First pass of a two-stage recall: returns only IDs and snippets for a query (`limit` default 20), with optional `project`, `memory_type`, and `all_projects`. |
 | `recall_full` | Second pass: fetch full content for a batch of IDs from `recall_index`. Batch the IDs in one call. |
 | `forget` | Delete a memory by ID. |
 | `edit` | Change a memory in place by ID, keeping its ID, creation time, and source. Pass only the fields to change. |
-| `context` | Return the most recent memories for a project (`limit` default 20), for priming a session. |
+| `context` | Return the most recent memories for a project (`limit` default 20), for priming a session, with optional `project` and `all_projects`. |
 | `consolidate` | Store a session summary plus a list of facts at the end of a session. |
+
+`recall`, `recall_index`, and `context` stay in the project of the folder
+`poppy serve` was started in, plus memories saved without a project. To look
+elsewhere, name a `project` or set `all_projects`. They cover every project when
+the folder is unknown or belongs to no project. That includes clients set up with
+`--daemon` that connect to the daemon directly. `poppy recall` in a terminal
+always searches every project, unless you pass `--project`.
 
 `remember`, `forget`, and `edit` are explicit writes by the agent, so they are
 not gated by the automatic-capture consent described under

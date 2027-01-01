@@ -313,6 +313,8 @@ class HybridEngine(RetrievalEngine):
             return False
         if filters.without_project and mem.project:
             return False
+        if filters.current_projects and mem.project and mem.project not in filters.current_projects:
+            return False
         if filters.memory_type and mem.memory_type != filters.memory_type:
             return False
         if filters.since and mem.created_at < filters.since:
@@ -474,14 +476,17 @@ class HybridEngine(RetrievalEngine):
         fts_ranks: dict[str, int] = {}
         fts_query = _tokenize_for_fts(query)
         if fts_query:
+            # In the query, not only in _passes_filters: in a large store, other
+            # projects' matches could otherwise use up the whole LIMIT.
+            clauses, params = filters.project_sql("m.project") if filters else ([], [])
             try:
                 fts_rows = self._conn.execute(
-                    """SELECT m.*, rank FROM memory_fts fts
+                    f"""SELECT m.*, rank FROM memory_fts fts
                        JOIN memories m ON fts.id = m.id
-                       WHERE memory_fts MATCH ?
+                       WHERE {" AND ".join(["memory_fts MATCH ?", *clauses])}
                        ORDER BY rank
                        LIMIT ?""",
-                    (fts_query, k * 5),
+                    (fts_query, *params, k * 5),
                 ).fetchall()
             except Exception as exc:
                 # Only FTS syntax errors mean the query cannot match anything.
@@ -568,11 +573,9 @@ class HybridEngine(RetrievalEngine):
         clauses: list[str] = []
         params: list = []
         if filters:
-            if filters.project:
-                clauses.append("project = ?")
-                params.append(filters.project)
-            if filters.without_project:
-                clauses.append("(project IS NULL OR project = '')")
+            project_clauses, project_params = filters.project_sql()
+            clauses.extend(project_clauses)
+            params.extend(project_params)
             if filters.memory_type:
                 clauses.append("memory_type = ?")
                 params.append(filters.memory_type)

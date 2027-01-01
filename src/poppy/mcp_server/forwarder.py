@@ -15,6 +15,8 @@ from mcp.server.stdio import stdio_server
 from mcp.shared.message import SessionMessage
 
 from poppy.mcp_server.auth import load_daemon_token
+from poppy.mcp_server.scope import PROJECTS_HEADER, encode_projects
+from poppy.project import project_from_cwd, stored_project_names
 
 _DEFAULT_DRAIN_GRACE = 10.0
 
@@ -230,6 +232,11 @@ async def _run_forwarder(poppy_dir: Path, port: int, drain_grace: float = _DEFAU
     token = load_daemon_token(poppy_dir)
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    # One daemon serves every folder, so only this process knows which one its
+    # client works in.
+    projects = stored_project_names(project_from_cwd(os.getcwd()))
+    if projects:
+        headers[PROJECTS_HEADER] = encode_projects(projects)
 
     state = _BridgeState()
     try:

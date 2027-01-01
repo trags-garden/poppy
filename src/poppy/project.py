@@ -121,3 +121,15 @@ def project_from_cwd(cwd: str | None, max_depth: int = 6) -> str | None:
             break
         current = current.parent
     return None
+
+
+def stored_project_names(project: str | None) -> list[str]:
+    """The names this project's memories are stored under.
+
+    In a git worktree that is also the worktree's folder name, which earlier
+    versions used as the project.
+    """
+    if not project:
+        return []
+    folder = getattr(project, "worktree_folder", None)
+    return [project, folder] if folder else [project]

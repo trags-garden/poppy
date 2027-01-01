@@ -19,7 +19,7 @@ from poppy import telemetry
 from poppy.engine.interface import RetrievalEngine
 from poppy.models import Filters, ScoredMemory, renderable_memory_fields
 from poppy.paths import ensure_poppy_dir
-from poppy.project import project_from_cwd
+from poppy.project import project_from_cwd, stored_project_names
 from poppy.runtime import get_fast_engine, get_poppy_dir
 from poppy.sources import IMPORT_SOURCE_TYPES
 
@@ -233,18 +233,6 @@ def _multi_token_retrieve(
     return out
 
 
-def _stored_project_names(project: str | None) -> list[str]:
-    """The names this project's memories are stored under.
-
-    In a git worktree that is also the worktree's folder name, which earlier
-    versions used as the project.
-    """
-    if not project:
-        return []
-    folder = getattr(project, "worktree_folder", None)
-    return [project, folder] if folder else [project]
-
-
 def _retrieve_for_project(
     engine: RetrievalEngine, tokens: list[str], project: str | None, limit: int
 ) -> list[ScoredMemory]:
@@ -257,7 +245,7 @@ def _retrieve_for_project(
     """
     per_name = [
         _multi_token_retrieve(engine, tokens, Filters(project=name), limit=limit)
-        for name in _stored_project_names(project)
+        for name in stored_project_names(project)
     ]
     # Take turns, so a worktree's older memories can't crowd out the project's.
     results = [r for turn in zip_longest(*per_name) for r in turn if r is not None]
@@ -375,7 +363,7 @@ def session_start():
         try:
             engine = get_fast_engine(poppy_dir)
             # Outside a known project, never list other projects' memories.
-            filters = [Filters(project=name) for name in _stored_project_names(project)]
+            filters = [Filters(project=name) for name in stored_project_names(project)]
             scoped = [m for f in filters or [Filters(without_project=True)] for m in engine.list_all(f, limit=10_000)]
             scoped.sort(key=lambda m: m.created_at, reverse=True)
             memory_count = len(scoped)

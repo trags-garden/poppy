@@ -424,11 +424,9 @@ class SeedEngine(RetrievalEngine):
         clauses = ["memory_fts MATCH ?"]
         params: list = [escaped_query]
         if filters:
-            if filters.project:
-                clauses.append("m.project = ?")
-                params.append(filters.project)
-            if filters.without_project:
-                clauses.append("(m.project IS NULL OR m.project = '')")
+            project_clauses, project_params = filters.project_sql("m.project")
+            clauses.extend(project_clauses)
+            params.extend(project_params)
             if filters.memory_type:
                 clauses.append("m.memory_type = ?")
                 params.append(filters.memory_type)
@@ -500,11 +498,9 @@ class SeedEngine(RetrievalEngine):
         clauses: list[str] = []
         params: list = []
         if filters:
-            if filters.project:
-                clauses.append("project = ?")
-                params.append(filters.project)
-            if filters.without_project:
-                clauses.append("(project IS NULL OR project = '')")
+            project_clauses, project_params = filters.project_sql()
+            clauses.extend(project_clauses)
+            params.extend(project_params)
             if filters.memory_type:
                 clauses.append("memory_type = ?")
                 params.append(filters.memory_type)
