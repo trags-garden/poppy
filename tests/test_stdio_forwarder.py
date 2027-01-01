@@ -729,3 +729,41 @@ async def test_bridge_drops_pre_initialize_client_replies():
     assert result == [0]
     with pytest.raises(anyio.WouldBlock):
         local_receive.receive_nowait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("through_daemon", [True, False])
+async def test_serve_searches_the_project_of_the_folder_it_starts_in(tmp_path, through_daemon):
+    token = "forwarder-test-token"
+    poppy_dir = tmp_path / "poppy"
+    poppy_dir.mkdir()
+    (poppy_dir / "daemon.token").write_text(f"{token}\n")
+    (poppy_dir / "config.json").write_text('{"engine": "seed"}')
+    # A name that is not ASCII and holds the header's separator.
+    folder = tmp_path / "blåbær, api"
+    folder.mkdir()
+    (folder / "package.json").touch()
+    harness = _start_daemon(poppy_dir, token) if through_daemon else None
+    env = {
+        "POPPY_DIR": str(poppy_dir),
+        "POPPY_DAEMON_PORT": str(harness.port if harness else 1),
+        "POPPY_LAUNCH_AGENTS_DIR": str(tmp_path / "agents"),
+        "POPPY_TELEMETRY_OFF": "1",
+    }
+    executable = Path(sys.executable).parent / "poppy"
+    params = StdioServerParameters(command=str(executable), args=["serve"], env=env, cwd=folder)
+
+    try:
+        async with stdio_client(params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                for project in (folder.name, "client-a"):
+                    await session.call_tool("remember", {"content": f"database of {project}", "project": project})
+                here = (await session.call_tool("recall", {"query": "database"})).content[0].text
+                everywhere = await session.call_tool("recall", {"query": "database", "all_projects": True})
+    finally:
+        if harness:
+            _stop_daemon(harness)
+
+    assert f"database of {folder.name}" in here and "client-a" not in here
+    assert "client-a" in everywhere.content[0].text

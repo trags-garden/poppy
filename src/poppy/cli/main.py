@@ -1348,12 +1348,14 @@ def _positive_float_env(name: str, default: float) -> float:
 def _run_in_process_stdio(poppy_dir: Path, source: str) -> None:
     from poppy import writers
     from poppy.mcp_server.server import create_mcp_server
+    from poppy.project import project_from_cwd, stored_project_names
 
     # Correctness is the DB gate the engine's connection holds (a migration cannot
     # run while it is open). Registration supplies a friendly name if that gate
     # blocks a migration; it does not refuse migrations itself.
     with writers.registered(poppy_dir, "serve"):
-        mcp = create_mcp_server(poppy_dir=poppy_dir, source=source)
+        current_projects = tuple(stored_project_names(project_from_cwd(os.getcwd())))
+        mcp = create_mcp_server(poppy_dir=poppy_dir, source=source, current_projects=current_projects)
         # MCP stdio requires a clean JSON-RPC stream on stdout. Log to stderr.
         click.echo(f"Starting Poppy MCP server (storage: {poppy_dir})", err=True)
         mcp.run(transport="stdio")

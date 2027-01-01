@@ -83,3 +83,21 @@ def test_without_project_filter_leaves_out_every_project(tmp_path, engine_kind):
 
     assert [r.memory.id for r in engine.retrieve("python", filters=filters)] == ["everywhere"]
     assert [m.id for m in engine.list_all(filters=filters)] == ["everywhere"]
+
+
+@pytest.mark.parametrize("engine_kind", ["seed", "bloom"])
+def test_current_projects_filter_keeps_other_projects_out(tmp_path, engine_kind):
+    db_path = tmp_path / "memories.db"
+    engine = (
+        SeedEngine(db_path=db_path)
+        if engine_kind == "seed"
+        else BloomEngine(db_path=db_path, bi_encoder=_FakeBiEncoder(), cross_encoder=_FakeCrossEncoder())
+    )
+    engine.ingest(_memory("everywhere", "python"))
+    for project in ("client-a", "client-b", "old-worktree"):
+        engine.ingest(replace(_memory(project, "python"), project=project))
+    filters = Filters(current_projects=("client-b", "old-worktree"))
+
+    expected = {"everywhere", "client-b", "old-worktree"}
+    assert {r.memory.id for r in engine.retrieve("python", filters=filters)} == expected
+    assert {m.id for m in engine.list_all(filters=filters)} == expected

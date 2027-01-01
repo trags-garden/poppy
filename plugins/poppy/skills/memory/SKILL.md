@@ -21,7 +21,8 @@ decisions, preferences, and lessons across sessions.
 
 **Tool surface:**
 - `remember(content, memory_type, project)`: store a single memory.
-- `recall_index(query, project, limit)`: IDs and snippets only.
+- `recall_index(query, project, limit)`: IDs and snippets only. Searches the current
+  project unless you name another or set `all_projects`, for when the user asks for it.
 - `recall_full(ids)`: fetch full content for a batch of IDs.
 - `recall(query, project, limit)`: convenience, index and full in one call (use sparingly).
 - `consolidate(session_summary, facts, project)`: store learnings at session end.
