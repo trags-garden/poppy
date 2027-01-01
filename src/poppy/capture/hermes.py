@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from poppy import consolidation
@@ -32,7 +33,8 @@ from poppy.capture.backend import HERMES
 from poppy.capture.lock import SESSION_END_POLL_S, SESSION_END_RETRY_S, single_flight
 from poppy.capture.orchestrator import CaptureOrchestrator, CapturePlan
 from poppy.capture.policy import is_capture_enabled
-from poppy.capture.transcript import DEFAULT_PER_MESSAGE_CHARS, MIN_TURN_CHARS, Turn
+from poppy.capture.redaction import redactor
+from poppy.capture.transcript import DEFAULT_PER_MESSAGE_CHARS, MIN_TURN_CHARS, Turn, clip_turn
 from poppy.config import PoppyConfig, load_config, resolved_consolidate_settings
 from poppy.project import project_from_cwd
 from poppy.runtime import get_engine, get_poppy_dir
@@ -41,6 +43,9 @@ from poppy.sources import source_from_capture_host
 # The most of one chat that is sent. A chat with more unread text than this is read
 # from the end, where its conclusions are.
 MAX_TRANSCRIPT_CHARS = 32_000
+
+# The most of one memory the bot saved itself that is listed in the prompt.
+MAX_SAVED_CHARS = 500
 
 # How Hermes starts the message that replaces the turns it compacted. Those turns
 # were read before they were dropped.
@@ -61,18 +66,30 @@ def prepare(payload: dict) -> dict:
     # Compaction can move a chat to a new session id, so its marker may sit under the old one.
     markers = {state.get(key, {}).get(_MARKER_KEY) for key in (session_id, payload.get("parent_session_id")) if key}
     unread = _unread(turns, markers - {None})
-    if len(unread) < consolidation.MIN_BACKSTOP_TURNS or not any(turn["role"] == "user" for turn in unread):
+    # A chat this short was never worth a request, but what follows a part that was read
+    # is its end, and may not come back.
+    minimum = 1 if len(unread) < len(turns) else consolidation.MIN_BACKSTOP_TURNS
+    if len(unread) < minimum or not any(turn["role"] == "user" for turn in unread):
         return {}
 
-    transcript = consolidation.format_transcript(_newest(unread), char_budget=MAX_TRANSCRIPT_CHARS)
+    # Redacted apart from the turns above, so that the marker of a turn stays the same
+    # when the redaction settings change.
+    redact = redactor(cfg)
+    sendable = _read_turns(payload.get("messages"), redact)[len(turns) - len(unread) :]
+    transcript = consolidation.format_transcript(_newest(sendable), char_budget=MAX_TRANSCRIPT_CHARS)
     saved = payload.get("saved")
     if saved:
         # The bot saves memories during the chat too. Without a chosen model nothing
         # else would notice the same memory in other words.
-        listed = "\n".join(f"- {' '.join(str(text).split())}" for text in saved)
+        # Redacted before it is shortened, like the turns.
+        texts = (" ".join(redact(str(text)).split()) for text in saved)
+        listed = "\n".join(f"- {clip_turn(text, MAX_SAVED_CHARS)}" for text in texts)
         transcript = f"Already stored during this session, skip these:\n{listed}\n\n{transcript}"
-    prompt = consolidation.CONSOLIDATION_PROMPT.format(
-        max_items=resolved_consolidate_settings(cfg).max_items, transcript=transcript
+    prompt = consolidation.extraction_prompt(
+        consolidation.CONSOLIDATION_PROMPT,
+        transcript,
+        max_items=resolved_consolidate_settings(cfg).max_items,
+        redact=redact,
     )
     return {"prompt": prompt, "marker": _marker(turns)}
 
@@ -143,7 +160,7 @@ def _parse(reply: object) -> list[dict[str, str]] | None:
     return items if items or consolidation._find_json_array(reply) == [] else None
 
 
-def _read_turns(messages: object) -> list[Turn]:
+def _read_turns(messages: object, redact: Callable[[str], str] | None = None) -> list[Turn]:
     turns: list[Turn] = []
     for message in messages if isinstance(messages, list) else []:
         role, text = message.get("role"), message.get("text")
@@ -152,9 +169,7 @@ def _read_turns(messages: object) -> list[Turn]:
         text = text.strip()
         if len(text) < MIN_TURN_CHARS or text.startswith(_COMPACTION_PREFIXES):
             continue
-        if len(text) > DEFAULT_PER_MESSAGE_CHARS:
-            text = text[:DEFAULT_PER_MESSAGE_CHARS].rstrip() + "…"
-        turns.append({"role": role, "text": text})
+        turns.append({"role": role, "text": clip_turn(text, DEFAULT_PER_MESSAGE_CHARS, redact)})
     return turns
 
 

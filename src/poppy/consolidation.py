@@ -46,6 +46,7 @@ from poppy.capture.lock import (
 )
 from poppy.capture.orchestrator import CaptureOrchestrator, CapturePlan
 from poppy.capture.policy import is_capture_enabled
+from poppy.capture.redaction import redactor
 from poppy.capture.transcript import detect_transcript_host
 from poppy.capture.watermark import get_watermark
 from poppy.capture.window import read_window
@@ -58,9 +59,9 @@ from poppy.sources import source_from_capture_host
 
 _WRITABLE_TYPES_PROMPT = ", ".join(json.dumps(memory_type) for memory_type in WRITABLE_MEMORY_TYPES)
 
-# Minimum qualifying turns in a SessionEnd backstop window before a consolidation
-# pass is worthwhile. Preserves the pre-watermark gate; the mid-session loop adds
-# its own minimum-content gate.
+# Minimum new turns before a flush that is not the last one is worthwhile. Fewer
+# wait for the next capture. At session end there is no next one, so that flush
+# takes any turn that is left. The mid-session loop has its own minimum-content gate.
 MIN_BACKSTOP_TURNS = 4
 
 # Minimum characters of substantive new content in a mid-session capture window
@@ -87,7 +88,7 @@ Cap: {{max_items}} items.
 Respond with ONLY the JSON array, no prose, no fences.
 
 Transcript:
-{{transcript}}
+{{text}}
 """
 
 
@@ -110,6 +111,15 @@ def is_enabled(
 # ---------------------------------------------------------------------------
 # Transcript I/O
 # ---------------------------------------------------------------------------
+
+
+def extraction_prompt(template: str, text: str, *, max_items: int, redact: Callable[[str], str]) -> str:
+    """Put the chat ``text`` in a prompt template, redacted.
+
+    Only the chat is redacted, not the finished prompt: a custom entry can be an
+    ordinary word, and masking it in the instructions would change what they say.
+    """
+    return template.format(max_items=max_items, text=redact(text))
 
 
 def format_transcript(messages: list[dict[str, str]], char_budget: int = 16000) -> str:
@@ -745,8 +755,9 @@ def consolidate_stop_event(payload: dict) -> int:
         # The lock keeps cadence, preCompact, and sessionEnd from extracting the
         # same window concurrently. read_window also clamps an oversized watermark.
         watermark = get_watermark(poppy_dir, session_id)
-        window = read_window(Path(transcript_path), watermark=watermark)
-        if len(window.messages) < MIN_BACKSTOP_TURNS:
+        redact = redactor(cfg)
+        window = read_window(Path(transcript_path), watermark=watermark, redact=redact)
+        if len(window.messages) < (1 if session_end else MIN_BACKSTOP_TURNS):
             return 0
 
         transcript = format_transcript(window.messages)
@@ -756,7 +767,7 @@ def consolidate_stop_event(payload: dict) -> int:
         max_items = resolved_consolidate_settings(cfg).max_items
         plan = CapturePlan(
             session_id=session_id,
-            prompt=CONSOLIDATION_PROMPT.format(max_items=max_items, transcript=transcript),
+            prompt=extraction_prompt(CONSOLIDATION_PROMPT, transcript, max_items=max_items, redact=redact),
             source_type=source_from_capture_host(app),
             project=project,
             transcript_path=transcript_path,
@@ -807,7 +818,8 @@ def consolidate_capture_event(payload: dict) -> int:
             return 0  # defer the remainder to the SessionEnd backstop
 
         watermark = get_watermark(poppy_dir, session_id)
-        window = read_window(Path(transcript_path), watermark=watermark)
+        redact = redactor(cfg)
+        window = read_window(Path(transcript_path), watermark=watermark, redact=redact)
         if _window_substance(window.messages) < MIN_CAPTURE_CHARS:
             return 0  # minimum-content gate — too little new content to be worth a fire
 
@@ -818,7 +830,7 @@ def consolidate_capture_event(payload: dict) -> int:
         max_items = resolved_consolidate_settings(cfg).max_items
         plan = CapturePlan(
             session_id=session_id,
-            prompt=CONSOLIDATION_PROMPT.format(max_items=max_items, transcript=transcript),
+            prompt=extraction_prompt(CONSOLIDATION_PROMPT, transcript, max_items=max_items, redact=redact),
             source_type=source_from_capture_host(app),
             project=project,
             transcript_path=transcript_path,
@@ -854,7 +866,7 @@ Cap: {{max_items}} items.
 Respond with ONLY the JSON array, no prose, no fences.
 
 Compact summary:
-{{summary}}
+{{text}}
 """
 
 
@@ -904,11 +916,15 @@ def consolidate_compact_event(payload: dict) -> int:
         return 0
 
     max_items = resolved_consolidate_settings(cfg).max_items
+    redact = redactor(cfg)
     transcript_path = payload.get("transcript_path")
     plan = CapturePlan(
         session_id=event_id,
         # Cap summary input — compact_summary can run several KB; keep prompt small.
-        prompt=COMPACT_CONSOLIDATION_PROMPT.format(max_items=max_items, summary=summary[:12000]),
+        # Redact before the cut, which could otherwise split a secret.
+        prompt=extraction_prompt(
+            COMPACT_CONSOLIDATION_PROMPT, redact(summary)[:12000], max_items=max_items, redact=redact
+        ),
         source_type=source_from_capture_host(app),
         project=project,
         transcript_path=transcript_path,

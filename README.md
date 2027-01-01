@@ -246,7 +246,7 @@ What fires when, once automatic capture is enabled globally:
   and stops at a per-session soft cap in Claude Code and Cursor. Codex has no
   soft cap because it has no end-of-session flush.
 - **At session end in Claude Code and Cursor**, a backstop pass flushes whatever
-  the mid-session loop has not captured yet. Codex `Stop` fires after each turn,
+  the mid-session loop has not captured yet, down to a single message. Codex `Stop` fires after each turn,
   so Poppy uses it only as a liveness signal and never as a flush.
 - **Around context compaction**, Claude Code consolidates the compact summary;
   Cursor flushes the live transcript at `preCompact` before compaction begins.
@@ -314,7 +314,8 @@ for Hermes too.
 
 - When a chat ends, or Hermes shortens a long one, the plugin sends the part Poppy has
   not read yet to Hermes' model, in one request without tools. Chats with fewer than
-  four new messages are skipped, and so are scheduled jobs and subagents.
+  four messages are skipped, and so are scheduled jobs and subagents. Once a part of a
+  chat was read, any new message from you is enough for the next request.
 - A chat that starts or ends in the folder of a project you turned off is not sent.
 - To use a cheaper model for this, set `auxiliary.poppy_capture` in Hermes'
   `config.yaml`. If the request fails, Hermes applies its own fallback settings. If
@@ -356,12 +357,13 @@ reminder that capture is off for the project.
 
 ### Secret redaction
 
-An extraction model can copy a credential out of your transcript into a
-memory ("the staging DB is `postgres://admin:hunter2@db`"). Before a
-captured candidate becomes a memory, Poppy masks secret-shaped tokens in
-place with `[REDACTED]`. This runs at the earliest seam shared by all
-three capture paths (mid-session, session end, post-compact), so the raw
-value never reaches the store, the capture journal, or Trags sync.
+Automatic capture masks secret-shaped tokens in place with `[REDACTED]`. It
+does so at two points, in every capture path (mid-session, session end,
+compaction, and the end of a Hermes chat):
+
+1. **In the chat text, before it is sent to the model that reads it.**
+2. **In each memory that model returns, before it is saved.** The raw value
+   never reaches the store, the capture journal, or Trags sync.
 
 Masked today: private-key blocks (`-----BEGIN ... PRIVATE KEY-----`),
 passwords in connection-string URLs, `Bearer` tokens, AWS access key ids
@@ -383,7 +385,7 @@ poppy redaction remove "company-specific-secret"
 poppy redaction remove --env INTERNAL_API_TOKEN
 ```
 
-Literal entries are case-sensitive and match anywhere in captured content.
+Literal entries are case-sensitive and match anywhere in the chat text and in captured memories.
 Environment-variable entries look up the variable's current value when Poppy
 redacts a capture; `poppy redaction list` shows only the variable name, never
 its value. Configured literals are secrets themselves, so `list` hides their
@@ -590,7 +592,7 @@ Set `POPPY_MODEL_IDLE_S` to change the 600-second model idle-unload timeout; zer
 | `POPPY_DAEMON_PORT` | Port for the [MCP daemon](#mcp-daemon) (default `7679`). |
 | `POPPY_SERVE_NO_DAEMON` | Set to `1` to make stdio `poppy serve` run in process instead of forwarding to the daemon, like `--no-daemon`. |
 | `POPPY_FASTEMBED_CACHE` | Directory for downloaded embedding and reranker model files. Defaults to `$XDG_CACHE_HOME/fastembed`, or `~/.cache/fastembed`. |
-| `POPPY_AUTOSYNC_DISABLE` | Set to `1` to turn off the automatic background sync with Trags after writes. |
+| `POPPY_AUTOSYNC_DISABLE` | Set to `1` to turn off the automatic background sync with Trags after writes and at session start. |
 | `POPPY_AUTOSYNC_DEBOUNCE` | Seconds to wait before an automatic sync so a burst of writes becomes one (default `1.0`). |
 | `POPPY_CONSOLIDATE` | `1` or `0` forces automatic capture on or off. `1` replaces consent but does not choose a receiver; see [Zero-touch capture](#zero-touch-capture). |
 | `POPPY_CONSOLIDATE_MODEL`, `POPPY_CONSOLIDATE_BASE_URL`, `POPPY_CONSOLIDATE_API_KEY` | Name, address, and key of the model you chose. They override what `poppy autocapture model` saved. Model and address are both required, and so is a key unless the server is on this machine; see [Who reads your chats](#who-reads-your-chats). |
@@ -684,7 +686,11 @@ forgets the list and uploads every project.
 
 Once your Trags key is set up, by default each local change (a new memory, an
 edit, a forget, a restore) starts a background sync: Poppy pulls changes from
-Trags, then pushes yours. `poppy sync run` does the same by hand. A push sends
+Trags, then pushes yours. Opening a session in Claude Code, Cursor or Codex does
+the same, so a memory saved on another device can be found soon after the session
+starts. The session doesn't wait for it, so that memory may be missing from the
+list shown at the very start. Sessions opened within 30 seconds of each other share
+one sync. `poppy config set auto-sync off` turns both off. `poppy sync run` does the same by hand. A push sends
 the memories that changed since the last push, and an upload that fails is
 tried again on the next push. Trags accepts 120 changes a minute, so a large
 first sync pauses and continues by itself. When two devices edit the same memory, the newer
