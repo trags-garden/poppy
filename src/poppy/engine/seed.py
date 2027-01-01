@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from poppy.db import apply_row_factory, open_with_upgrades, write_txn
+from poppy.engine._origins import ORIGINS_SCHEMA, has_origins, record_origin
 from poppy.engine._timestamps import (
     TIMESTAMP_MIGRATION,
     InvalidTimestampError,
@@ -247,7 +248,7 @@ def _seed_store_is_current(conn: sqlite3.Connection) -> bool:
     cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
     if "expires_at" not in cols:
         return False
-    return migration_applied(conn, TIMESTAMP_MIGRATION)
+    return has_origins(conn) and migration_applied(conn, TIMESTAMP_MIGRATION)
 
 
 class SeedEngine(RetrievalEngine):
@@ -280,6 +281,7 @@ class SeedEngine(RetrievalEngine):
         """Bring a just-opened store up to date. Idempotent, and re-run inside the gate."""
         apply_row_factory(conn)
         conn.executescript(SCHEMA)
+        conn.execute(ORIGINS_SCHEMA)
         _migrate_expires_at(conn)
         normalise_stored_timestamps(conn)
 
@@ -404,6 +406,7 @@ class SeedEngine(RetrievalEngine):
                     self._conn.execute(_INSERT_SQL_ENRICHED, (*params, memory.content))
                 else:
                     self._conn.execute(_INSERT_SQL, params)
+            record_origin(self._conn, memory)
             return memory.id
 
     def supersede(
@@ -413,7 +416,9 @@ class SeedEngine(RetrievalEngine):
             if before_delete is not None:
                 before_delete(self._conn)
             self.delete(old_id)
-            return self.ingest(memory)
+            self.ingest(memory)
+            record_origin(self._conn, memory, replaces=old_id)
+            return memory.id
 
     def retrieve(self, query: str, filters: Filters | None = None, limit: int = 10) -> list[ScoredMemory]:
         # SQLite reads a negative LIMIT as "no limit", which would keep the
@@ -424,7 +429,7 @@ class SeedEngine(RetrievalEngine):
         clauses = ["memory_fts MATCH ?"]
         params: list = [escaped_query]
         if filters:
-            project_clauses, project_params = filters.project_sql("m.project")
+            project_clauses, project_params = filters.project_sql("m")
             clauses.extend(project_clauses)
             params.extend(project_params)
             if filters.memory_type:

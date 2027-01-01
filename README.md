@@ -98,7 +98,8 @@ that was already open does not see Poppy until you quit and reopen it.
 - **Hooks**: Claude Code, Cursor, and Codex hooks surface relevant memories and
   capture new ones. They look in the current project, then in memories saved
   without a project, and never in other projects. A git worktree counts as its
-  main project. Claude Code and Cursor use
+  main project. See [Folders with the same name](#folders-with-the-same-name).
+  Claude Code and Cursor use
   end-of-session and compaction backstops; Codex uses cadence-only capture.
 - **Zero-touch capture**: with your one-time consent, Poppy extracts
   durable memories from your sessions automatically, using the same AI tool you
@@ -331,6 +332,21 @@ Before anything is written, a reconciler dedups each candidate against
 the store: clear duplicates are skipped, clear updates supersede the old
 memory (tombstoned and restorable for 7 days), and everything uncertain
 is added rather than merged.
+
+### Folders with the same name
+
+A project is named after its folder. When two folders share a name, such as
+`client-a/api` and `client-b/api`, Poppy keeps them apart by the address of their
+git remote `origin`. Copies of one repository share their memories. Some memories
+still show up in both folders:
+
+- memories saved before this version, because nothing tells where they came from
+- memories that arrived through sync, which doesn't send the address
+- memories saved outside an agent's hooks and tools, such as in `poppy ui`
+- everything, when one of the folders has no git remote
+
+`poppy list`, `poppy ui`, sync, and the lists of projects you turned off go by the
+name alone.
 
 ### Turning capture off for one project
 

@@ -997,7 +997,7 @@ async def _call(server, tool, arguments):
 async def test_search_stays_in_the_current_project_unless_asked_for_more(tmp_path, tool, arguments):
     engine = SeedEngine(tmp_path / "memories.db")
     _save_for_two_clients(engine)
-    server = create_mcp_server(poppy_dir=tmp_path, engine=engine, current_projects=("client-b",))
+    server = create_mcp_server(poppy_dir=tmp_path, engine=engine, current_project="client-b")
 
     text = await _call(server, tool, arguments)
     assert "note of client-b" in text and "note of None" in text
@@ -1029,7 +1029,7 @@ async def test_search_covers_everything_when_the_project_is_unknown(tmp_path, mo
 @pytest.mark.parametrize("tool, arguments", SEARCH_TOOLS)
 async def test_an_empty_search_says_how_to_look_in_other_projects(tmp_path, tool, arguments):
     engine = SeedEngine(tmp_path / "memories.db")
-    server = create_mcp_server(poppy_dir=tmp_path, engine=engine, current_projects=("client-b",))
+    server = create_mcp_server(poppy_dir=tmp_path, engine=engine, current_project="client-b")
 
     text = await _call(server, tool, arguments)
 

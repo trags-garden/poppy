@@ -12,6 +12,7 @@ project tag they can never be recalled by.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 # Markers that indicate a project root, in priority order. CLAUDE.md / AGENTS.md
@@ -33,14 +34,20 @@ PROJECT_MARKERS: tuple[str, ...] = (
 
 
 class ProjectName(str):
-    """A project name that remembers the worktree folder it was resolved from.
+    """A project name that remembers the folder it was resolved from.
 
-    Earlier versions used a worktree's folder name as its project, so stored
-    memories and the capture deny-list can still hold that name. Carrying it
-    here lets both keep working without every caller passing a second value.
+    The name alone is what memories are stored under, what sync sends and what
+    the lists of turned-off projects hold. What it carries here is for telling
+    apart what the name cannot, without every caller passing more values.
     """
 
+    # Earlier versions used a worktree's folder name as its project, so stored
+    # memories and the capture deny-list can still hold that name.
     worktree_folder: str | None = None
+    # The git address, and the folder it was read in. Two folders with the same
+    # name but different addresses are different projects.
+    origin: str | None = None
+    folder: str = ""
 
 
 def _main_checkout(root: Path) -> Path | None:
@@ -75,12 +82,73 @@ def _main_checkout(root: Path) -> Path | None:
     return common.parent if common.name == ".git" else None
 
 
+def _remote_url(config: Path) -> str | None:
+    """The URL of the remote called origin in a git config file."""
+    try:
+        lines = config.read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return None
+    in_origin = False
+    for line in map(str.strip, lines):
+        if line.startswith("["):
+            in_origin = re.match(r'\[\s*remote\s+"origin"\s*\]', line, re.IGNORECASE) is not None
+        elif in_origin:
+            key, _, value = line.partition("=")
+            if key.strip().lower() == "url":
+                return value.strip().strip('"') or None
+    return None
+
+
+def _address(url: str) -> str:
+    """The owner and repository in a remote URL, the same for every way to write it.
+
+    The host is left out: an SSH alias for a second account (`github-work:`)
+    replaces it, and two clones of one repository must not count as two projects.
+    Leaving it out also means a token in the URL is never stored.
+    """
+    if "://" in url:
+        scheme, _, rest = url.partition("://")
+        path = rest if scheme.lower() == "file" else rest.partition("/")[2]
+    elif re.match(r"[^/]+:", url):
+        path = url.partition(":")[2]
+    else:
+        path = url
+    return path.strip("/").removesuffix(".git").lower()
+
+
+def _git_origin(root: Path) -> str | None:
+    """The git address of the repository ``root`` is in, and where in it, or None."""
+    top = next((folder for folder in (root, *root.parents) if (folder / ".git").exists()), None)
+    if top is None:
+        return None
+    git = top / ".git"
+    try:
+        if git.is_file():
+            # A worktree or submodule. Only a worktree has a commondir, which
+            # leads to the config it shares with the main checkout.
+            git = top / git.read_text(encoding="utf-8").strip().removeprefix("gitdir:").strip()
+            if (git / "commondir").is_file():
+                git = git / (git / "commondir").read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return None
+    address = _address(_remote_url(git / "config") or "")
+    if not address:
+        return None
+    # One repository can hold several projects, even several with the same name.
+    inside = root.relative_to(top).as_posix()
+    return address if inside == "." else f"{address}#{inside}"
+
+
 def _project_name(root: Path) -> str | None:
     main = _main_checkout(root)
-    if main is None or not main.name or main.name == root.name:
-        return root.name or None
-    name = ProjectName(main.name)
-    name.worktree_folder = root.name
+    folder = main if main is not None and main.name else root
+    if not folder.name:
+        return None
+    name = ProjectName(folder.name)
+    if folder.name != root.name:
+        name.worktree_folder = root.name
+    name.origin = _git_origin(folder)
+    name.folder = str(folder)
     return name
 
 
@@ -132,4 +200,17 @@ def stored_project_names(project: str | None) -> list[str]:
     if not project:
         return []
     folder = getattr(project, "worktree_folder", None)
-    return [project, folder] if folder else [project]
+    if not folder:
+        return [project]
+    older = ProjectName(folder)
+    older.origin, older.folder = project.origin, project.folder
+    return [project, older]
+
+
+def in_current_project(name: str | None, current: str | None) -> str | None:
+    """``name``, as the current project when that is the one it names.
+
+    Someone who types or passes "api" while working in a folder called that
+    means this one, not every folder with the name.
+    """
+    return next((known for known in stored_project_names(current) if known == name), name)

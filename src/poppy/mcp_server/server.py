@@ -9,9 +9,10 @@ from mcp.server.fastmcp.exceptions import ToolError
 
 from poppy import __version__
 from poppy.engine.interface import RetrievalEngine
-from poppy.mcp_server.scope import projects_from_context
+from poppy.mcp_server.scope import project_from_context
 from poppy.models import MEMORY_TYPES, Filters, renderable_memory_fields
 from poppy.paths import ensure_poppy_dir
+from poppy.project import in_current_project
 from poppy.runtime import get_engine
 from poppy.sources import client_name_from_context
 from poppy.sources import resolve_source as _resolve_source
@@ -235,7 +236,7 @@ class PoppyMcpServer:
         since: str | None = None,
         limit: int = 10,
         include_expired: bool = False,
-        current_projects: tuple[str, ...] = (),
+        current_project: str | None = None,
     ) -> dict:
         # `since` goes through the same parse path as the CLI's --since
         # (ISO date/datetime or a duration like "7d"), normalized to UTC so
@@ -255,7 +256,7 @@ class PoppyMcpServer:
             memory_type=memory_type,
             since=since_dt,
             include_expired=include_expired,
-            current_projects=current_projects,
+            current_project=current_project,
         )
         results = self._engine.retrieve(query, filters=filters, limit=limit)
 
@@ -314,11 +315,11 @@ class PoppyMcpServer:
         project: str | None = None,
         memory_type: str | None = None,
         limit: int = 20,
-        current_projects: tuple[str, ...] = (),
+        current_project: str | None = None,
     ) -> dict:
         """Return a compact index (id + snippet + score). Use before recall_full."""
         limit = _clamp_limit(limit)
-        filters = Filters(project=project, memory_type=memory_type, current_projects=current_projects)
+        filters = Filters(project=project, memory_type=memory_type, current_project=current_project)
         results = self._engine.retrieve(query, filters=filters, limit=limit)
 
         # Same relevance floor as handle_recall; 0.0 default is a no-op.
@@ -400,11 +401,11 @@ class PoppyMcpServer:
         return {"memory_ids": memory_ids}
 
     async def handle_context(
-        self, project: str | None = None, limit: int = 20, current_projects: tuple[str, ...] = ()
+        self, project: str | None = None, limit: int = 20, current_project: str | None = None
     ) -> dict:
         """Top-N most recent memories scoped to a project, ranked by recency."""
         limit = _clamp_limit(limit)
-        filters = Filters(project=project, current_projects=current_projects)
+        filters = Filters(project=project, current_project=current_project)
         memories = self._engine.list_all(filters=filters, limit=limit)
         self._record_returned(memories)
         if not memories:
@@ -426,11 +427,11 @@ def create_mcp_server(
     json_response: bool = False,
     stateless_http: bool = False,
     engine_error_sink: Callable[[str], None] | None = None,
-    current_projects: tuple[str, ...] = (),
+    current_project: str | None = None,
 ) -> FastMCP:
     """Create and configure the MCP server with Poppy tools.
 
-    ``current_projects`` is what the client works in, when this process serves
+    ``current_project`` is what the client works in, when this process serves
     one client. It is not read from the working folder here: an app can start the
     server in a folder of its own, which would hide every memory.
     """
@@ -456,15 +457,19 @@ def create_mcp_server(
     mcp._poppy_engine = handler._engine
     mcp._poppy_engine_error = handler._engine_error
 
-    def search_scope(ctx: Context, project: str | None, all_projects: bool) -> tuple[str, ...]:
-        if project or all_projects:
-            return ()
-        return current_projects or projects_from_context(ctx)
+    def working_in(ctx: Context) -> str | None:
+        return current_project or project_from_context(ctx)
 
-    def nothing_found(message: str, scope: tuple[str, ...]) -> str:
+    def search_scope(ctx: Context, project: str | None, all_projects: bool) -> tuple[str | None, str | None]:
+        """The project asked for, and the one to stay in when none was."""
+        if project or all_projects:
+            return in_current_project(project, working_in(ctx)), None
+        return None, working_in(ctx)
+
+    def nothing_found(message: str, scope: str | None) -> str:
         if not scope:
             return message
-        return f"{message} Only searched project {scope[0]!r}. Set all_projects to search every project."
+        return f"{message} Only searched project {str(scope)!r}. Set all_projects to search every project."
 
     @mcp.tool()
     async def remember(
@@ -495,7 +500,7 @@ def create_mcp_server(
         result = await handler.handle_remember(
             content,
             memory_type,
-            project,
+            in_current_project(project, working_in(ctx)),
             related_to,
             ttl=ttl,
             expires_at=expires_at,
@@ -598,9 +603,9 @@ def create_mcp_server(
             limit: Max results (default 10)
             all_projects: Search every project, not only the current one. Use when the user asks for it
         """
-        scope = search_scope(ctx, project, all_projects)
+        project, scope = search_scope(ctx, project, all_projects)
         result = await handler.handle_recall(
-            query, project, memory_type, since=since, limit=limit, current_projects=scope
+            query, project, memory_type, since=since, limit=limit, current_project=scope
         )
         if "error" in result:
             raise ToolError(result["error"])
@@ -632,8 +637,8 @@ def create_mcp_server(
             limit: Max results (default 20)
             all_projects: Search every project, not only the current one. Use when the user asks for it
         """
-        scope = search_scope(ctx, project, all_projects)
-        result = await handler.handle_recall_index(query, project, memory_type, limit=limit, current_projects=scope)
+        project, scope = search_scope(ctx, project, all_projects)
+        result = await handler.handle_recall_index(query, project, memory_type, limit=limit, current_project=scope)
         if not result["results"]:
             return nothing_found("No memories found.", scope)
         lines = []
@@ -686,7 +691,10 @@ def create_mcp_server(
             project: Project name (optional, for scoping)
         """
         result = await handler.handle_consolidate(
-            session_summary, facts, project=project, source=handler.resolve_source(ctx)
+            session_summary,
+            facts,
+            project=in_current_project(project, working_in(ctx)),
+            source=handler.resolve_source(ctx),
         )
         if "error" in result:
             raise ToolError(result["error"])
@@ -701,8 +709,8 @@ def create_mcp_server(
             limit: Max memories to return (default 20)
             all_projects: Include every project, not only the current one. Use when the user asks for it
         """
-        scope = search_scope(ctx, project, all_projects)
-        result = await handler.handle_context(project, limit=limit, current_projects=scope)
+        project, scope = search_scope(ctx, project, all_projects)
+        result = await handler.handle_context(project, limit=limit, current_project=scope)
         if not result["context"]:
             if project is not None:
                 return f"No memories for project {project!r}."

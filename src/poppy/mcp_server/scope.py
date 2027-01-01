@@ -6,19 +6,28 @@ shared daemon has no such folder, so the forwarder sends the project along.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, urlencode
 
-PROJECTS_HEADER = "X-Poppy-Projects"
+from poppy.project import ProjectName
 
-
-def encode_projects(projects: Iterable[str]) -> str:
-    # Header values are ASCII, and folder names can hold anything, commas included.
-    return ",".join(quote(name, safe="") for name in projects)
+PROJECT_HEADER = "X-Poppy-Project"
+_DETAILS = ("worktree_folder", "origin", "folder")
 
 
-def projects_from_context(ctx: object) -> tuple[str, ...]:
-    """The projects the forwarder named for this request, or none."""
+def encode_project(project: str) -> str:
+    # Header values are ASCII, and folder names can hold anything.
+    details = {key: getattr(project, key, None) for key in _DETAILS}
+    return urlencode({"name": str(project), **{key: value for key, value in details.items() if value}})
+
+
+def project_from_context(ctx: object) -> ProjectName | None:
+    """The project the forwarder named for this request, if any."""
     request = getattr(getattr(ctx, "request_context", None), "request", None)
-    value = request.headers.get(PROJECTS_HEADER, "") if request is not None else ""
-    return tuple(unquote(name) for name in value.split(",") if name)
+    fields = parse_qs(request.headers.get(PROJECT_HEADER, "")) if request is not None else {}
+    if "name" not in fields:
+        return None
+    project = ProjectName(fields["name"][0])
+    for key in _DETAILS:
+        if key in fields:
+            setattr(project, key, fields[key][0])
+    return project
