@@ -1459,7 +1459,8 @@ def daemon_restart():
 @click.option(
     "--allow-remote",
     is_flag=True,
-    help="Permit a non-loopback --host (exposes the unauthenticated delete/edit API to your network).",
+    help="Permit a non-loopback --host. The UI has no login, so anyone who can reach the port can list, read, edit, "
+    "supersede, delete and restore every memory, including those in Trash.",
 )
 def ui(host: str, port: int, no_open: bool, allow_remote: bool):
     """Browse and manage memories in a local web UI."""
@@ -1468,16 +1469,18 @@ def ui(host: str, port: int, no_open: bool, allow_remote: bool):
 
     from poppy.ui.server import LOOPBACK_HOSTS
 
-    # The UI has no auth: binding a non-loopback host publishes the delete/edit
-    # API to anyone who can reach it. Refuse unless the user explicitly opts in.
+    # The UI has no auth: binding a non-loopback host lets anyone who can reach it
+    # read and change every memory. Refuse unless the user explicitly opts in.
     if host not in LOOPBACK_HOSTS and not allow_remote:
         raise click.UsageError(
             f"Refusing to bind non-loopback host {host!r}: the Poppy UI has no authentication, "
-            "so this would expose your memories' delete/edit API to the network. "
+            "so anyone on the network could read, change and delete every memory. "
             "Re-run with --allow-remote if you really intend this."
         )
     if host not in LOOPBACK_HOSTS:
-        click.echo(f"⚠  Binding {host}: the UI's delete/edit API is now reachable, unauthenticated, from your network.")
+        click.echo(
+            f"⚠  Binding {host}: anyone on your network can now read, change and delete every memory, without a login."
+        )
 
     # Silence HF Hub / transformers noise that surfaces when the BloomEngine lazy-loads
     # its bi-encoder + cross-encoder on the first edit. The UI doesn't load these at
