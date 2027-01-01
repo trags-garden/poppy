@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from urllib.parse import unquote
 
 # Markers that indicate a project root, in priority order. CLAUDE.md / AGENTS.md
 # beat package files because the user authored them deliberately; package files
@@ -104,16 +105,32 @@ def _address(url: str) -> str:
 
     The host is left out: an SSH alias for a second account (`github-work:`)
     replaces it, and two clones of one repository must not count as two projects.
-    Leaving it out also means a token in the URL is never stored.
+    Leaving it out also means a token in the URL is never stored. A token can also
+    sit in the query, or in a URL inside the URL when a proxy is used.
+
+    A remote that is a folder on this computer keeps a leading slash. It means
+    nothing on another computer, so sync leaves it out.
     """
-    if "://" in url:
-        scheme, _, rest = url.partition("://")
-        path = rest if scheme.lower() == "file" else rest.partition("/")[2]
-    elif re.match(r"[^/]+:", url):
+    local = url.lower().startswith("file://")
+    if local:
+        path = url[len("file://") :]
+    elif "://" in url:
+        path = url
+        while "://" in path:
+            # Drop the login and host before decoding: a password can hold an
+            # encoded slash, and decoding it first would leave half of it behind.
+            path = re.split(r"[?#]", path.partition("://")[2])[0].partition("/")[2]
+            if "://" not in path:
+                path = unquote(path)
+    elif re.match(r"[^/\\]{2,}:", url):
         path = url.partition(":")[2]
     else:
-        path = url
-    return path.strip("/").removesuffix(".git").lower()
+        local, path = True, url
+    if not local:
+        # What is left of a proxied URL can still hold "user:token@host/".
+        path = re.sub(r"^.*[^/@]@[^/]+/", "", path)
+    path = path.strip("/").removesuffix(".git").lower()
+    return f"/{path}" if local and path else path
 
 
 def _git_origin(root: Path) -> str | None:

@@ -341,12 +341,17 @@ git remote `origin`. Copies of one repository share their memories. Some memorie
 still show up in both folders:
 
 - memories saved before this version, because nothing tells where they came from
-- memories that arrived through sync, which doesn't send the address
+- memories synced from a computer with an older version of Poppy
 - memories saved outside an agent's hooks and tools, such as in `poppy ui`
 - everything, when one of the folders has no git remote
 
-`poppy list`, `poppy ui`, sync, and the lists of projects you turned off go by the
-name alone.
+`poppy list`, `poppy ui`, and the lists of projects you turned off or don't sync
+go by the name alone.
+
+If you sync, the address (such as `client-a/api`) goes to Trags with the memory, so
+your other computers can tell the folders apart too. The folder's path, the host and
+any token in the address stay on this computer. Use the same `origin` on each
+computer: a fork and the original count as two projects.
 
 ### Turning capture off for one project
 

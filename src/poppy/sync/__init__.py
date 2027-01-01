@@ -171,6 +171,12 @@ def _note_transport_progress(
     return exc
 
 
+def _origin_field(tombstones: TombstoneStore, memory: Memory) -> dict[str, str]:
+    """The git address to send with a memory. Left out when unknown, so the server keeps what it has."""
+    origin = tombstones.project_origin(memory)
+    return {"project_origin": origin} if origin else {}
+
+
 def _fresh_row_to_push(engine: RetrievalEngine, memory: object) -> object | None:
     """Re-read a row snapshotted by push's candidate scan: the row to send, or None.
 
@@ -596,7 +602,11 @@ def push(
                 # Always sent, even as null: its presence tells the server that
                 # this version marks its restores, so anything else is an edit.
                 restored_at = utc_iso(tombstones.restored_at(payload.id))
-                row = {**memory_to_wire(payload), "restored_at": restored_at}  # type: ignore[arg-type]
+                row = {
+                    **memory_to_wire(payload),  # type: ignore[arg-type]
+                    "restored_at": restored_at,
+                    **_origin_field(tombstones, payload),  # type: ignore[arg-type]
+                }
                 if not send(iso, lambda row=row: client.upsert(row)):
                     catch_up_done = False
                     watermark_locked = True
@@ -610,6 +620,7 @@ def push(
                     sent = send(iso, lambda mid=payload.memory.id: client.delete(mid))
                 else:
                     row = tombstone_to_wire(payload)  # type: ignore[arg-type]
+                    row.update(_origin_field(tombstones, payload.memory))
                     sent = send(iso, lambda row=row: client.upsert(row))
                 if not sent:
                     catch_up_done = False
