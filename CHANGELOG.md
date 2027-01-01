@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A first sync of more than 120 memories now finishes by itself. Poppy waits when Trags asks it to slow down, instead of stopping until the next saved memory.
+- **Disconnecting from Trags, or turning `auto-sync` off, now also stops a sync that is already running.** Before, it finished with the old key and could still upload memories. The command waits until it has stopped, and says so when it could not confirm that.
 
 ## [0.4.1] - 2026-11-04
 

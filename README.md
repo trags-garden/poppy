@@ -690,6 +690,15 @@ tried again on the next push. Trags accepts 120 changes a minute, so a large
 first sync pauses and continues by itself. When two devices edit the same memory, the newer
 edit wins.
 
+To stop syncing, run `poppy config set auto-sync off`, or
+`poppy config set trags-api-key ""` to disconnect this machine. Both wait for a
+background sync that is already running, which stops after the request it is in the
+middle of. After that, nothing more is sent in the background. A key in
+`POPPY_TRAGS_API_KEY` still counts, so unset that too, or turn `auto-sync` off. What
+was not sent yet stays here and goes up if you connect again. A `poppy sync` command
+still running in another terminal stops the same way when you remove the key, but
+nothing waits for it. What is already on Trags stays there.
+
 Forgetting is different: it wins over an edit, even a newer one. If you forget a
 memory on one device and edit it on another, it stays forgotten until someone
 restores it. An edit that never reached Trags is not thrown away: the edited
