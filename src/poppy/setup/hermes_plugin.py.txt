@@ -387,7 +387,7 @@ class PoppyMemoryProvider(MemoryProvider):
                 cmd.extend(["--", content[:5000]])
                 result = _run_poppy(cmd, timeout=_REMEMBER_TIMEOUT)
                 if result["success"]:
-                    self._saved.append(content[:500])
+                    self._saved.append(content[:5000])
                 else:
                     logger.warning("Poppy memory mirror remember failed: %s", result.get("error", "unknown error"))
             except Exception as e:
@@ -456,7 +456,7 @@ class PoppyMemoryProvider(MemoryProvider):
         result = _run_poppy(cmd, timeout=_REMEMBER_TIMEOUT)
         if not result["success"]:
             return tool_error(result.get("error", "Remember failed"))
-        self._saved.append(content[:500])
+        self._saved.append(content[:5000])
         return json.dumps({"result": result.get("output", "Memory stored.").strip()})
 
     def _tool_forget(self, args: dict) -> str:

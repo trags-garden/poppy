@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `poppy sync projects`, `poppy sync leave-out` and `poppy sync include` show and change what syncs. A left-out project stays on this machine in both directions, except that forgetting a memory Trags already has still deletes it there, without sending its text. When you leave a project out, Poppy offers to remove what this machine already synced from Trags, and keeps the copies here. Including the project again puts them back.
 - `poppy autocapture model` chooses the model that reads a chat when its app's own tool is missing or fails: a hosted model with your own key, or a local one such as Ollama. It names who will receive the text before you confirm. `poppy setup claude-code`, `cursor` and `codex` offer the same choice when it is needed.
 - **Poppy can save memories when a Hermes Agent chat ends, using the model Hermes itself uses.** Run `poppy setup hermes-agent` again to get it. Setup asks first, separately from the other apps, and nothing is sent until you say yes. `auxiliary.poppy_capture` in Hermes' `config.yaml` picks another model for it.
+- **Poppy also syncs when a session starts** in Claude Code, Cursor or Codex, so a memory saved on another device can be found without a local change or `poppy sync run`. It runs in the background and follows the same rules: nothing happens without a Trags key or with `auto-sync` off, nothing is uploaded before you chose what to sync, and left-out projects stay out.
 - `poppy setup hermes-agent --project NAME` sets a default project for memories from a Hermes profile.
 - `poppy autocapture status` shows which app tools were found and the model you chose, and `poppy doctor` warns for each app whose chats cannot be saved.
 
@@ -29,10 +30,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `poppy setup cursor` and `poppy setup codex` now ask for capture consent, as `poppy setup claude-code` does.
 - When a conflict check on a memory you save has no tool or model it may use, the memory is saved and Poppy says the check was skipped.
 - `poppy setup trags` starts the first sync itself.
+- Automatic capture applies secret redaction, including your own `poppy redaction` entries, to the chat text before extraction as well as to the memories that come back. The README lists both points.
 
 ### Fixed
 
+- **The last few messages of a session are no longer lost.** Automatic capture skipped up to three messages that were left when a Claude Code or Cursor session, or a Hermes chat it had already read a part of, ended. This can add one request to the extraction model per session.
 - A first sync of more than 120 memories now finishes by itself. Poppy waits when Trags asks it to slow down, instead of stopping until the next saved memory.
+- **Disconnecting from Trags, or turning `auto-sync` off, now also stops a sync that is already running.** Before, it finished with the old key and could still upload memories. The command waits until it has stopped, and says so when it could not confirm that.
 
 ## [0.4.1] - 2026-11-04
 

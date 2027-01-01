@@ -13,6 +13,7 @@ Auth: ``Authorization: Bearer <api_key>`` (Trags `usr_xxx` API key).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import httpx
@@ -32,6 +33,17 @@ class TragsError(PoppyError):
     def __init__(self, *args: object, status_code: int | None = None) -> None:
         super().__init__(*args)
         self.status_code = status_code
+
+
+class SyncStoppedError(PoppyError):
+    """The person disconnected from Trags, or turned auto-sync off, while this sync ran.
+
+    Not a ``TragsError``: the server did nothing wrong, and the sync loops must not
+    count it as a failed row and carry on with the next.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("Sync stopped, because this machine was disconnected from Trags.")
 
 
 class TragsResponseError(TragsError):
@@ -174,8 +186,11 @@ class TragsClient:
         *,
         timeout: float = 30.0,
         client: httpx.Client | None = None,
+        may_send: Callable[[], bool] | None = None,
     ):
+        """``may_send`` is asked before every request. False raises ``SyncStoppedError``."""
         self.base_url = base_url.rstrip("/")
+        self._may_send = may_send
         self._owns_client = client is None
         self._client = client or httpx.Client(
             timeout=timeout,
@@ -292,6 +307,8 @@ class TragsClient:
         the same thing to a caller - no usable response - and would otherwise
         still escape as the raw traceback this exists to remove.
         """
+        if self._may_send is not None and not self._may_send():
+            raise SyncStoppedError()
         try:
             return self._client.request(method, url, **kwargs)
         except httpx.RequestError as exc:

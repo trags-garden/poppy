@@ -1,4 +1,4 @@
-"""Auto-sync: run a bidirectional `pull-then-push` after every local write.
+"""Auto-sync: a bidirectional `pull-then-push` after every local write and at session start.
 
 Design:
 
@@ -9,6 +9,10 @@ Design:
          If a worker is already running it'll see the pending flag on
          its next loop iteration; if not, the new worker picks it up.
 
+  trigger_at_session_start(...)  — the same, for a session that just opened, so
+      changes made on another device arrive without a local write. Sessions
+      opened together share one sync.
+
   run_worker(poppy_dir)          — invoked by the hidden CLI subcommand.
       1. Non-blocking flock on ~/.poppy/sync.lock. If held, exit (another
          worker is running; it'll observe our pending flag).
@@ -17,6 +21,9 @@ Design:
            - delete `pending` (any new write re-touches it).
            - sleep DEBOUNCE_S to coalesce bursts.
            - run `sync.sync()` (pull-then-push); log to sync-worker.log.
+         Each round reads the settings again, and every request asks whether
+         this machine is still connected, so turning sync off stops a worker
+         that is already running. `wait_for_worker` waits until it has.
       3. Release and close lock.
       4. If the loop ended with no pending work, check once for a new flag;
          re-acquire and drain with the remaining round budget if it is set.
@@ -41,16 +48,23 @@ from poppy.paths import ensure_poppy_dir
 
 PENDING_FILENAME = "sync.pending"
 LOCK_FILENAME = "sync.lock"
+SESSION_START_FILENAME = "sync.session-start"
 LOG_FILENAME = "sync-worker.log"
 # Subprocess stdout/stderr (model-load chatter, tracebacks) goes here so the
 # structured LOG_FILENAME stays parseable. Capped at MAX_RAW_LOG_BYTES.
 RAW_LOG_FILENAME = "sync-worker.raw.log"
 MAX_RAW_LOG_BYTES = 1 * 1024 * 1024  # 1 MB rolling truncate
 MAX_HANDOFF_PASSES = 32
+# How long turning sync off waits for a running worker. The longest it does without
+# asking whether it may go on is one request, or a pause the server asked for (60 s).
+STOP_TIMEOUT_S = 120.0
 
 # Coalesce bursts of writes. Long enough to absorb a consolidate() that
 # inserts ~10 facts back-to-back, short enough to feel "automatic".
 DEBOUNCE_S = float(os.environ.get("POPPY_AUTOSYNC_DEBOUNCE", "1.0"))
+
+# Sessions opened within this many seconds of each other share one sync.
+SESSION_START_INTERVAL_S = 30.0
 
 
 def _is_enabled(poppy_dir: Path) -> bool:
@@ -143,6 +157,32 @@ def trigger(poppy_dir: Path, *, _spawn=None) -> bool:
         return False
 
 
+def trigger_at_session_start(poppy_dir: Path, *, _spawn=None) -> bool:
+    """``trigger``, unless another session did this moments ago. Never raises.
+
+    The pending flag alone does not cover that: a worker clears it before its
+    round, so the next session would set it again and cause a second round.
+    """
+    try:
+        if not _is_enabled(poppy_dir):
+            return False
+        ensure_poppy_dir(poppy_dir)
+        with open(poppy_dir / SESSION_START_FILENAME, "a+") as stamp:
+            # Held only for the check, so a session that finds it taken was opened
+            # at the same moment as the one that is starting the sync.
+            fcntl.flock(stamp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stamp.seek(0)
+            last = stamp.read().strip()
+            # A time in the future comes from a clock that was set back since.
+            if last and 0 <= time.time() - float(last) < SESSION_START_INTERVAL_S:
+                return False
+            stamp.truncate(0)
+            stamp.write(str(time.time()))
+        return trigger(poppy_dir, _spawn=_spawn)
+    except Exception:
+        return False
+
+
 def _log(poppy_dir: Path, msg: str) -> None:
     try:
         log_path = poppy_dir / LOG_FILENAME
@@ -161,20 +201,24 @@ def _do_sync(poppy_dir: Path) -> dict:
     """
     from poppy.config import load_config, resolve_trags_api_key
     from poppy.runtime import get_engine
-    from poppy.sync import TragsClient
+    from poppy.sync import TragsClient, connection_check
     from poppy.sync import sync as do_sync
     from poppy.sync.choice import SyncChoiceError
-    from poppy.sync.client import TragsAuthError, auth_error_message
+    from poppy.sync.client import SyncStoppedError, TragsAuthError, auth_error_message
     from poppy.sync.state import clear_resolved_errors, get_remote, load, record_error
     from poppy.tombstones import TombstoneStore
 
+    may_send = connection_check(poppy_dir, automatic=True)
     cfg = load_config(poppy_dir)
+    # A worker can start after auto-sync was turned off, from a write just before it.
+    if cfg.auto_sync != "on":
+        return {"skipped": "auto_sync_off"}
     api_key = resolve_trags_api_key(cfg)
     if not api_key:
         return {"skipped": "no_api_key"}
     engine = get_engine(poppy_dir)
     tombstones = TombstoneStore(poppy_dir / "memories.db")
-    client = TragsClient(base_url=cfg.trags_api_url, api_key=api_key)
+    client = TragsClient(base_url=cfg.trags_api_url, api_key=api_key, may_send=may_send)
     # Snapshot the error-slot generations this cycle starts with so a clean sync
     # clears only what it saw — not a failure recorded concurrently mid-cycle
     # (a newer generation, even with identical text).
@@ -188,6 +232,8 @@ def _do_sync(poppy_dir: Path) -> dict:
                 poppy_dir=poppy_dir,
                 dry_run=False,
             )
+    except SyncStoppedError:
+        return {"skipped": "disconnected"}
     except SyncChoiceError:
         # Retrying can't repair it. `poppy sync status` says what to run.
         return {"skipped": "sync_choice_unreadable"}
@@ -294,6 +340,27 @@ def _drain_pending(poppy_dir: Path, *, rounds: int, max_rounds: int) -> tuple[_D
             "worker stops, the next write starts a new one",
         )
     return "budget_exhausted", rounds
+
+
+def wait_for_worker(poppy_dir: Path, *, timeout_s: float = STOP_TIMEOUT_S) -> bool:
+    """Wait until no worker holds the sync lock. False when one still does after ``timeout_s``.
+
+    Called after sync was turned off. A worker that starts later reads the new
+    settings and does nothing, so True means that no upload can follow.
+    """
+    lock_path = poppy_dir / LOCK_FILENAME
+    if not lock_path.exists():
+        return True
+    deadline = time.monotonic() + timeout_s
+    with open(lock_path, "a") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return False
+            time.sleep(0.1)
 
 
 def run_worker(poppy_dir: Path, *, max_rounds: int = 32) -> None:

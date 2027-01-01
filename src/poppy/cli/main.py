@@ -24,6 +24,7 @@ from poppy.cli.sync_choice import (
 from poppy.config import (
     CONSOLIDATE_KEY,
     STORED_KEYS,
+    TRAGS_API_KEY_ENV,
     PoppyConfig,
     StoredKey,
     config_key,
@@ -31,6 +32,7 @@ from poppy.config import (
     model_address_host,
     model_address_origin,
     parse_setting,
+    resolve_trags_api_key,
     update_config,
 )
 from poppy.engine.interface import RetrievalEngine
@@ -731,6 +733,21 @@ def _stored_key_failure(key: StoredKey, poppy_dir: Path) -> str:
     return stored_key_outcome(key, poppy_dir) or keychain.probe()
 
 
+def _wait_for_running_sync(poppy_dir: Path) -> None:
+    """After sync was turned off, return only once the background sync has stopped."""
+    from poppy.sync.auto import wait_for_worker
+
+    if wait_for_worker(poppy_dir, timeout_s=0):
+        return
+    click.echo("Waiting for a sync that is still running to stop...")
+    if not wait_for_worker(poppy_dir):
+        raise click.ClickException(
+            "The setting is saved, but a background sync is still running and may still send memories. "
+            "Run this command again to check."
+        )
+    click.echo("It stopped.")
+
+
 def _report_stored_key(key: StoredKey, poppy_dir: Path, *, cleared: bool) -> None:
     """Say where a key just set was stored, or whether one just cleared is really gone.
 
@@ -865,12 +882,24 @@ def config_set(key: str, value: str):
                 _note_dropped_model_key(poppy_dir)
     if key in STORED_KEYS:
         _report_stored_key(STORED_KEYS[key], poppy_dir, cleared=value == "")
+        if key == "trags-api-key" and not value:
+            after = load_config(poppy_dir)
+            if resolve_trags_api_key(after) is None:
+                _wait_for_running_sync(poppy_dir)
+            elif after.auto_sync == "on":
+                # Another key still works, so a running sync has no reason to stop.
+                click.echo(
+                    f"This machine is still connected to Trags with the key in {TRAGS_API_KEY_ENV}. "
+                    "Unset it where your apps start, or run `poppy config set auto-sync off`."
+                )
         if key == "trags-api-key" and value:
             if note := waiting_note(poppy_dir, load_config(poppy_dir).trags_api_url):
                 click.echo(note)
         return
     shown = entry.display(parsed) if entry.display is not None else value
     click.echo(f"Set {key} = {shown}")
+    if key == "auto-sync" and parsed != "on":
+        _wait_for_running_sync(poppy_dir)
 
 
 @cli.group("redaction")
@@ -2629,8 +2658,9 @@ for _command in SYNC_CHOICE_COMMANDS:
 def _sync_client():
     """Build a Trags HTTP client from poppy config. Raises Abort if not set."""
     from poppy.config import load_config, resolve_trags_api_key
-    from poppy.sync import TragsClient
+    from poppy.sync import TragsClient, connection_check
 
+    may_send = connection_check(_get_poppy_dir())
     cfg = load_config(_get_poppy_dir())
     api_key = resolve_trags_api_key(cfg)
     if not api_key:
@@ -2641,7 +2671,7 @@ def _sync_client():
             err=True,
         )
         raise click.Abort()
-    return TragsClient(base_url=cfg.trags_api_url, api_key=api_key), cfg.trags_api_url
+    return TragsClient(base_url=cfg.trags_api_url, api_key=api_key, may_send=may_send), cfg.trags_api_url
 
 
 def _sync_tombstones():

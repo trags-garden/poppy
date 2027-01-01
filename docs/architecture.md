@@ -85,7 +85,8 @@ the watermark stays where it was. Note that the flow starts in
 `cli/`, passes through `consolidation.py`, and only its middle lives in
 `capture/`.
 
-**sync (after any write).** `sync/auto.py:trigger` touches `sync.pending` and
+**sync (after any write, and at session start).** `sync/auto.py:trigger`
+(`trigger_at_session_start` for a session, at most once in 30 seconds) touches `sync.pending` and
 `sync/auto.py:_spawn_worker` starts `poppy sync _auto-worker` →
 `cli/main.py:sync_auto_worker` → `sync/auto.py:run_worker` (takes `sync.lock`)
 → `sync/auto.py:_drain_pending` → `sync/auto.py:_do_sync` →
@@ -106,7 +107,7 @@ same data directory (`~/.poppy`, or `POPPY_DIR`):
 | CLI command | the user | `cli/main.py:main` |
 | Hook (short, must exit fast) | Claude Code, Cursor, Codex | `cli/hooks.py` |
 | Capture workers (four kinds, detached) | hooks and the Hermes plugin, via `cli/hooks.py:_spawn_detached_worker` | `cli/hooks.py:_capture_worker`, `_post_compact_worker`, `_session_end_worker`, `_hermes_store_worker` |
-| Auto-sync worker (detached) | any write, via `sync/auto.py:_spawn_worker` | `sync/auto.py:run_worker` |
+| Auto-sync worker (detached) | any write or session start, via `sync/auto.py:_spawn_worker` | `sync/auto.py:run_worker` |
 | Daemon: shared MCP over HTTP on loopback, plus model inference for other processes | a launchd or systemd service, or `poppy daemon start` (`mcp_server/lifecycle.py:start_daemon`) | `cli/main.py:serve` with HTTP transport, `mcp_server/daemon.py:create_http_app` |
 | stdio MCP server: a forwarder to the daemon, or an in-process server when no daemon answers | each MCP client running `poppy serve` | `cli/main.py:serve`, `mcp_server/forwarder.py:run_forwarder`, `mcp_server/server.py:create_mcp_server` |
 | Dashboard | `poppy ui` | `ui/server.py:create_app` |
@@ -132,6 +133,7 @@ Everything below lives in the data directory. Writers are named by module.
 | `update_check.json`, `update_check.json.lock` | Cached result of the update check | `update_check.py` |
 | `sync_state.json`, `sync_state.json.lock` | Sync watermarks and last errors, per server URL | `sync/state.py` |
 | `sync.pending`, `sync.lock` | "A sync is owed" flag, and the background worker's lock | `sync/auto.py` |
+| `sync.session-start` | When a session start last began a sync | `sync/auto.py` |
 | `sync-worker.log`, `sync-worker.raw.log` | Worker log, and its raw stdout and stderr | `sync/auto.py` |
 | `capture_state.json`, `capture_state.json.lock` | Per-session capture watermark and turn counters | `capture/_state.py`, through `capture/watermark.py` and `capture/cadence.py` |
 | `capture-<session>.flock` | Per-session capture lock (older versions used `capture-<session>.lock`) | `capture/lock.py` |

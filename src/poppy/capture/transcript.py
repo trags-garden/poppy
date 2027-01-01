@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,17 @@ DEFAULT_PER_MESSAGE_CHARS = 1500
 # noise (e.g. a bare "ok"). Tool-only turns flatten to empty text and are dropped
 # regardless.
 MIN_TURN_CHARS = 2
+
+
+def clip_turn(text: str, limit: int, redact: Callable[[str], str] | None = None) -> str:
+    """One turn's text, redacted and then shortened to ``limit`` characters.
+
+    Redaction has to see the whole text. A cut through the middle of a private key
+    or a URL password leaves a part that no pattern recognizes.
+    """
+    if redact is not None:
+        text = redact(text)
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
 def extract_text(content: Any) -> str:
@@ -78,6 +90,7 @@ def read_claude_code_turns(
     *,
     per_message_chars: int = DEFAULT_PER_MESSAGE_CHARS,
     min_chars: int = MIN_TURN_CHARS,
+    redact: Callable[[str], str] | None = None,
 ) -> list[Turn]:
     """All qualifying turns in a Claude Code JSONL transcript, oldest first.
 
@@ -111,9 +124,7 @@ def read_claude_code_turns(
             text = extract_text(msg.get("content")).strip()
             if len(text) < min_chars:  # tool-only (empty) and sub-threshold turns
                 continue
-            if len(text) > per_message_chars:
-                text = text[:per_message_chars].rstrip() + "…"
-            turns.append({"role": role, "text": text})
+            turns.append({"role": role, "text": clip_turn(text, per_message_chars, redact)})
     return turns
 
 
@@ -188,6 +199,7 @@ def read_codex_turns(
     *,
     per_message_chars: int = DEFAULT_PER_MESSAGE_CHARS,
     min_chars: int = MIN_TURN_CHARS,
+    redact: Callable[[str], str] | None = None,
 ) -> list[Turn]:
     """All qualifying message response items in a Codex rollout, oldest first."""
     if not path.exists():
@@ -217,9 +229,7 @@ def read_codex_turns(
             text = "\n".join(kept).strip()
             if len(text) < min_chars:
                 continue
-            if len(text) > per_message_chars:
-                text = text[:per_message_chars].rstrip() + "…"
-            turns.append({"role": role, "text": text})
+            turns.append({"role": role, "text": clip_turn(text, per_message_chars, redact)})
     return turns
 
 
@@ -246,6 +256,7 @@ def read_cursor_turns(
     *,
     per_message_chars: int = DEFAULT_PER_MESSAGE_CHARS,
     min_chars: int = MIN_TURN_CHARS,
+    redact: Callable[[str], str] | None = None,
 ) -> list[Turn]:
     """All qualifying user and assistant turns in a Cursor transcript."""
     if not path.exists():
@@ -286,9 +297,7 @@ def read_cursor_turns(
             text = "\n".join(cleaned).strip()
             if len(text) < min_chars:
                 continue
-            if len(text) > per_message_chars:
-                text = text[:per_message_chars].rstrip() + "…"
-            turns.append({"role": role, "text": text})
+            turns.append({"role": role, "text": clip_turn(text, per_message_chars, redact)})
     return turns
 
 
@@ -297,11 +306,12 @@ def read_transcript_turns(
     *,
     per_message_chars: int = DEFAULT_PER_MESSAGE_CHARS,
     min_chars: int = MIN_TURN_CHARS,
+    redact: Callable[[str], str] | None = None,
 ) -> list[Turn]:
     """Dispatch to the adapter selected from the transcript's record shape."""
     host = detect_transcript_host(path)
     if host == "codex":
-        return read_codex_turns(path, per_message_chars=per_message_chars, min_chars=min_chars)
+        return read_codex_turns(path, per_message_chars=per_message_chars, min_chars=min_chars, redact=redact)
     if host == "cursor":
-        return read_cursor_turns(path, per_message_chars=per_message_chars, min_chars=min_chars)
-    return read_claude_code_turns(path, per_message_chars=per_message_chars, min_chars=min_chars)
+        return read_cursor_turns(path, per_message_chars=per_message_chars, min_chars=min_chars, redact=redact)
+    return read_claude_code_turns(path, per_message_chars=per_message_chars, min_chars=min_chars, redact=redact)

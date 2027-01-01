@@ -126,6 +126,14 @@ def test_too_little_to_read_sends_nothing(poppy_dir: Path, messages) -> None:
     assert _prepare(messages) == {}
 
 
+def test_the_last_messages_of_a_chat_read_before_are_sent(poppy_dir: Path) -> None:
+    _store(_prepare(_chat(4)))
+    assert "message number 4" in _prepare(_chat(5))["prompt"]
+
+    only_an_answer = [*_chat(4), {"role": "assistant", "text": "a scheduled reminder"}]
+    assert _prepare(only_an_answer) == {}
+
+
 # --- The answer -----------------------------------------------------------
 
 
