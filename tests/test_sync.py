@@ -5060,3 +5060,38 @@ def test_pulled_live_evidence_is_removed_when_remote_holds_a_deletion(tmp_path, 
             == 1
         )
     assert load(tmp_path).remotes[client.base_url].pulled_live_versions == {}
+
+
+def _sync_up(engine, tombstones, client, poppy_dir):
+    return push(engine=engine, tombstones=tombstones, client=client, state=load(poppy_dir), poppy_dir=poppy_dir)
+
+
+@pytest.mark.parametrize("age", [timedelta(0), timedelta(seconds=30)], ids=["same_time", "older"])
+def test_push_sends_a_memory_saved_after_a_later_one_was_sent(tmp_path, age):
+    """Capture gives a batch one time and then saves it one by one, so a push can run in between."""
+    engine, tombstones = _engine_and_tombstones(tmp_path)
+    client = _FakeClient()
+    engine.ingest(_memory("mem_first", updated=_NOW))
+    _sync_up(engine, tombstones, client, tmp_path)
+    watermark = load(tmp_path).remotes[client.base_url].last_pushed_at
+
+    engine.ingest(_memory("mem_late", updated=_NOW - age))
+    _sync_up(engine, tombstones, client, tmp_path)
+    _sync_up(engine, tombstones, client, tmp_path)
+
+    assert [row["id"] for row in client.upserts] == ["mem_first", "mem_late"]
+    assert load(tmp_path).remotes[client.base_url].last_pushed_at == watermark
+
+
+def test_push_retries_a_late_memory_that_failed(tmp_path):
+    engine, tombstones = _engine_and_tombstones(tmp_path)
+    engine.ingest(_memory("mem_first", updated=_NOW))
+    _sync_up(engine, tombstones, _FakeClient(), tmp_path)
+    engine.ingest(_memory("mem_late", updated=_NOW))
+
+    failed = _sync_up(engine, tombstones, _FakeClient(upsert_error=TragsError("nope")), tmp_path)
+    client = _FakeClient()
+    _sync_up(engine, tombstones, client, tmp_path)
+
+    assert failed.errors == 1
+    assert [row["id"] for row in client.upserts] == ["mem_late"]
