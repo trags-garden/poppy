@@ -21,6 +21,9 @@ Design:
            - delete `pending` (any new write re-touches it).
            - sleep DEBOUNCE_S to coalesce bursts.
            - run `sync.sync()` (pull-then-push); log to sync-worker.log.
+         Each round reads the settings again, and every request asks whether
+         this machine is still connected, so turning sync off stops a worker
+         that is already running. `wait_for_worker` waits until it has.
       3. Release and close lock.
       4. If the loop ended with no pending work, check once for a new flag;
          re-acquire and drain with the remaining round budget if it is set.
@@ -52,6 +55,9 @@ LOG_FILENAME = "sync-worker.log"
 RAW_LOG_FILENAME = "sync-worker.raw.log"
 MAX_RAW_LOG_BYTES = 1 * 1024 * 1024  # 1 MB rolling truncate
 MAX_HANDOFF_PASSES = 32
+# How long turning sync off waits for a running worker. The longest it does without
+# asking whether it may go on is one request, or a pause the server asked for (60 s).
+STOP_TIMEOUT_S = 120.0
 
 # Coalesce bursts of writes. Long enough to absorb a consolidate() that
 # inserts ~10 facts back-to-back, short enough to feel "automatic".
@@ -195,20 +201,24 @@ def _do_sync(poppy_dir: Path) -> dict:
     """
     from poppy.config import load_config, resolve_trags_api_key
     from poppy.runtime import get_engine
-    from poppy.sync import TragsClient
+    from poppy.sync import TragsClient, connection_check
     from poppy.sync import sync as do_sync
     from poppy.sync.choice import SyncChoiceError
-    from poppy.sync.client import TragsAuthError, auth_error_message
+    from poppy.sync.client import SyncStoppedError, TragsAuthError, auth_error_message
     from poppy.sync.state import clear_resolved_errors, get_remote, load, record_error
     from poppy.tombstones import TombstoneStore
 
+    may_send = connection_check(poppy_dir, automatic=True)
     cfg = load_config(poppy_dir)
+    # A worker can start after auto-sync was turned off, from a write just before it.
+    if cfg.auto_sync != "on":
+        return {"skipped": "auto_sync_off"}
     api_key = resolve_trags_api_key(cfg)
     if not api_key:
         return {"skipped": "no_api_key"}
     engine = get_engine(poppy_dir)
     tombstones = TombstoneStore(poppy_dir / "memories.db")
-    client = TragsClient(base_url=cfg.trags_api_url, api_key=api_key)
+    client = TragsClient(base_url=cfg.trags_api_url, api_key=api_key, may_send=may_send)
     # Snapshot the error-slot generations this cycle starts with so a clean sync
     # clears only what it saw — not a failure recorded concurrently mid-cycle
     # (a newer generation, even with identical text).
@@ -222,6 +232,8 @@ def _do_sync(poppy_dir: Path) -> dict:
                 poppy_dir=poppy_dir,
                 dry_run=False,
             )
+    except SyncStoppedError:
+        return {"skipped": "disconnected"}
     except SyncChoiceError:
         # Retrying can't repair it. `poppy sync status` says what to run.
         return {"skipped": "sync_choice_unreadable"}
@@ -328,6 +340,27 @@ def _drain_pending(poppy_dir: Path, *, rounds: int, max_rounds: int) -> tuple[_D
             "worker stops, the next write starts a new one",
         )
     return "budget_exhausted", rounds
+
+
+def wait_for_worker(poppy_dir: Path, *, timeout_s: float = STOP_TIMEOUT_S) -> bool:
+    """Wait until no worker holds the sync lock. False when one still does after ``timeout_s``.
+
+    Called after sync was turned off. A worker that starts later reads the new
+    settings and does nothing, so True means that no upload can follow.
+    """
+    lock_path = poppy_dir / LOCK_FILENAME
+    if not lock_path.exists():
+        return True
+    deadline = time.monotonic() + timeout_s
+    with open(lock_path, "a") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return False
+            time.sleep(0.1)
 
 
 def run_worker(poppy_dir: Path, *, max_rounds: int = 32) -> None:

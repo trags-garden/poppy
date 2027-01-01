@@ -45,6 +45,7 @@ from poppy.engine.interface import RetrievalEngine
 from poppy.models import Memory
 from poppy.sync import choice as sync_choice
 from poppy.sync.client import (
+    SyncStoppedError,
     TragsAuthError,
     TragsClient,
     TragsConflictError,
@@ -83,6 +84,8 @@ __all__ = [
     "push",
     "pull",
     "sync",
+    "connection_check",
+    "SyncStoppedError",
     "remote_is_configured",
     "TragsClient",
     "TragsAuthError",
@@ -617,6 +620,12 @@ def push(
                 accepted_tombstones.append(payload)  # type: ignore[arg-type]
             accepted_ids.add(payload.id if kind == "live" else payload.memory.id)
             consecutive_transport = 0  # any success resets the circuit breaker
+        except SyncStoppedError:
+            # Disconnected since the last row. Keep what was done, as above.
+            catch_up_done = False
+            watermark_locked = True
+            first_fail_iso = first_fail_iso or iso
+            break
         except TragsAuthError as exc:
             # A revoked/invalid key fails every remaining upsert too. Freeze the
             # watermark and stop the push rather than hammering the server once
@@ -765,6 +774,8 @@ def push(
             try:
                 probe()
                 probe_ok = True
+            except SyncStoppedError:
+                pass  # Nothing was asked, so there is nothing to report.
             except TragsAuthError as exc:
                 errors += 1
                 auth_exc = exc
@@ -1468,6 +1479,42 @@ def sync(
     # was present, while an error a concurrent sync recorded mid-cycle survives —
     # an unconditional `clear_error()` here would wipe it.
     return SyncResult(push=push_res, pull=pull_res)
+
+
+def connection_check(poppy_dir: Path, *, automatic: bool = False) -> Callable[[], bool]:
+    """A check whether this machine is still connected the way it is right now.
+
+    False once the key or the server changed or was removed, and for an
+    ``automatic`` sync also once auto-sync was turned off. Asked before every
+    request, so it reads the settings again only when their file changed: a full
+    load can touch the keychain.
+    """
+    from poppy.config import _config_signature, load_config, resolve_trags_api_key
+
+    def connection() -> tuple[str | None, str] | None:
+        config = load_config(poppy_dir)
+        if automatic and config.auto_sync != "on":
+            return None
+        key = resolve_trags_api_key(config)
+        return (key, config.trags_api_url) if key else None
+
+    # The file's state is taken first, so a change during the load is seen next time.
+    seen = _config_signature(poppy_dir)
+    started_with = connection()
+    connected = started_with is not None
+
+    def check() -> bool:
+        nonlocal seen, connected
+        now = _config_signature(poppy_dir)
+        if connected and now != seen:
+            try:
+                connected = connection() == started_with
+            except Exception:
+                connected = False  # Settings that cannot be read are no permission to upload.
+            seen = now
+        return connected
+
+    return check
 
 
 def remote_is_configured(poppy_dir: Path) -> bool:
