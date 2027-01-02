@@ -223,8 +223,9 @@ its writer replaces the file atomically through an owner-only temporary file uni
   `consolidate`, which stores a session summary and facts the agent passes in,
   and `RetrievalEngine.consolidate`, an engine method that does nothing in
   either engine.
-- **Tombstone.** A Trash entry: a soft-deleted or superseded memory kept for
-  seven days so it can be restored, and so the deletion can sync. Stored by
+- **Tombstone.** A Trash entry: a memory kept so it can be restored, and so the
+  deletion can sync: seven days for a forgotten one, and as long as its replacement
+  exists for a superseded one. Stored by
   `tombstones.py:TombstoneStore`.
 - **Watermark.** A "processed up to here" marker. Capture keeps one per session
   (the last turn captured, in `capture_state.json`), advanced only after a

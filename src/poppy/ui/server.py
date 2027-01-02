@@ -81,7 +81,7 @@ class MemoryOut(BaseModel):
     tombstoned_at: str | None = None
     # `expires_at` is the memory's own TTL (or None for permanent memories).
     # `tombstone_expires_at` is when a tombstone auto-purges (set only when
-    # tombstoned=True). The two are unrelated.
+    # tombstoned=True, and not for a replaced memory, which has no deadline). The two are unrelated.
     expires_at: str | None = None
     tombstone_expires_at: str | None = None
     # Reverse pointer: when this memory was tombstoned by a supersede, the new
@@ -111,7 +111,7 @@ class MemoryOut(BaseModel):
         out = cls.from_memory(t.memory)
         out.tombstoned = True
         out.tombstoned_at = t.tombstoned_at.isoformat()
-        out.tombstone_expires_at = t.expires_at.isoformat()
+        out.tombstone_expires_at = t.expires_at.isoformat() if t.expires_at else None
         out.superseded_by = t.superseded_by
         return out
 
@@ -396,7 +396,7 @@ def create_app(poppy_dir: Path | None = None, allowed_hosts: list[str] | None = 
         return {
             "ok": True,
             "tombstoned_at": ts.tombstoned_at.isoformat(),
-            "expires_at": ts.expires_at.isoformat(),
+            "expires_at": ts.expires_at.isoformat() if ts.expires_at else None,
             "ttl_days": TTL_DAYS,
         }
 

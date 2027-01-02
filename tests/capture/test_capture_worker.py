@@ -100,6 +100,8 @@ def test_no_turn_extracted_twice_across_fire_and_backstop(
     prompts: list[str] = []
 
     def fake_call_llm(prompt, **kwargs):
+        if "OLDER memories" in prompt:
+            return []
         prompts.append(prompt)
         return [{"type": "fact", "content": facts[(len(prompts) - 1) % len(facts)]}]
 

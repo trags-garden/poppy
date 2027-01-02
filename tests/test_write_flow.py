@@ -39,7 +39,7 @@ def _conflict_llm(monkeypatch, target_id, *, confidence):
     monkeypatch.setattr(
         "poppy.consolidation.call_llm",
         lambda prompt, *, transcript_path, cfg, **kwargs: [
-            {"id": target_id, "confidence": confidence, "reason": "replaces"}
+            {"id": target_id, "confidence": confidence, "lost": "", "reason": "replaces"}
         ],
     )
 

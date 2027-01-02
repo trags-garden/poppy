@@ -202,7 +202,7 @@ function renderList() {
   const title = document.getElementById("list-title");
 
   if (state.scope === "tombstoned") {
-    eyebrow.textContent = "Tombstoned · restorable for 7 days";
+    eyebrow.textContent = "Tombstoned · restorable for 7 days, replaced ones for longer";
     title.innerHTML = `Recently <em>forgotten</em>`;
   } else if (state.q) {
     eyebrow.textContent = `Search · "${state.q}"`;
@@ -512,7 +512,7 @@ function renderDetail() {
             ? `<span>Replaced by <code class="rel-id" data-id="${escapeHtml(m.superseded_by)}">${escapeHtml(m.superseded_by)}</code></span>`
             : ""
         }
-        <span class="countdown">Auto-purges ${ageString(m.tombstone_expires_at, true)}.</span>
+        <span class="countdown">${m.tombstone_expires_at ? `Auto-purges ${ageString(m.tombstone_expires_at, true)}.` : "Kept while its replacement exists."}</span>
       </div>`
     : "";
 
@@ -700,7 +700,7 @@ function openSupersedeDialog() {
             </div>
           </div>
           <p class="margin-note">
-            The old memory <code>${escapeHtml(m.id)}</code> moves to the tombstone (restorable for 7 days).
+            The old memory <code>${escapeHtml(m.id)}</code> moves to the tombstone (restorable while the new one exists).
             The new memory keeps a back-pointer to it.
           </p>
         </div>

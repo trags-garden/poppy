@@ -329,9 +329,21 @@ for Hermes too.
 ### Before a memory is written
 
 Before anything is written, a reconciler dedups each candidate against
-the store: clear duplicates are skipped, clear updates supersede the old
-memory (tombstoned and restorable for 7 days), and everything uncertain
-is added rather than merged.
+the closest memories in the same project, whatever their type. Clear
+duplicates are skipped. The model that read the chat then checks, in one
+request per capture, which older memories a new one repeats or makes untrue, and
+those move to Trash. An older memory that still adds something stays, and
+everything uncertain is added rather than merged.
+
+When an agent saves a memory itself, Poppy answers with up to three older ones
+close to it, and the agent can replace one with `forget` and `replaced_by`.
+No extra model is asked.
+
+A replaced memory stays in Trash, and `poppy restore` can bring it back, for as
+long as the memory that replaced it exists or until its own expiry. Run
+`poppy forget` on it to let it go after 7 days like any other. Trags wipes its own
+copy of the text after 7 days, so after that only a device that still holds the
+text can restore it.
 
 ### Folders with the same name
 
@@ -473,7 +485,7 @@ wait, and `poppy doctor` reports missing or outdated embeddings.
 | `poppy list` | `--project`, `--type`, `--since`, `--limit`, `--json`, `--include-expired` | List all memories, newest first. |
 | `poppy edit MEMORY_ID` | `--content`, `--type`, `--project`, `--no-project`, `--ttl`, `--expires-at`, `--no-expiry` | Edit a memory in place. |
 | `poppy forget MEMORY_ID` | `--yes` | Soft delete a memory by ID, restorable for 7 days. |
-| `poppy restore MEMORY_ID` | | Restore a forgotten memory from Trash. Trash keeps it for at least 7 days; a memory whose own expiry has passed is not restored. |
+| `poppy restore MEMORY_ID` | | Restore a memory from Trash. Trash keeps a forgotten one for at least 7 days and a replaced one while its replacement exists; a memory whose own expiry has passed is not restored. |
 | `poppy expire` | `--yes` | List memories whose TTL has passed; `--yes` purges them. |
 | `poppy stats` | | Show memory stats. |
 | `poppy engines` | | Show the retrieval pipeline, dependency status, and keyword-only fallback. |
@@ -551,7 +563,7 @@ The MCP server (`poppy serve`) exposes these tools:
 | `recall` | Search memories by natural-language query, with optional `project`, `memory_type`, `since`, `limit` (default 10), and `all_projects`. Returns full content. |
 | `recall_index` | First pass of a two-stage recall: returns only IDs and snippets for a query (`limit` default 20), with optional `project`, `memory_type`, and `all_projects`. |
 | `recall_full` | Second pass: fetch full content for a batch of IDs from `recall_index`. Batch the IDs in one call. |
-| `forget` | Delete a memory by ID. |
+| `forget` | Delete a memory by ID, or hide one that a newer memory replaces (optional `replaced_by`). |
 | `edit` | Change a memory in place by ID, keeping its ID, creation time, and source. Pass only the fields to change. |
 | `context` | Return the most recent memories for a project (`limit` default 20), for priming a session, with optional `project` and `all_projects`. |
 | `consolidate` | Store a session summary plus a list of facts at the end of a session. |
@@ -747,7 +759,7 @@ row on the server is a live memory, the pull serves it again. A push that sends
 still counts the memories it skipped, and it does not prove the server agrees:
 a deletion the server refused is not sent again.
 
-Forgetting a memory is a soft delete: Trash keeps the record for at least
+Forgetting a memory (not replacing it, see above) is a soft delete: Trash keeps the record for at least
 7 days and `poppy restore` brings it back, unless the memory's own expiry has
 passed. When sync is configured, an expired deletion stays in Trash until the
 current sync server has confirmed the deletion, so it can remain there past 7

@@ -297,7 +297,7 @@ def remember(
             click.echo(f"  auto-supersede: {picked.memory.id} (confidence {picked.confidence:.2f})")
         click.echo(f"Remembered ({memory_type}): {content[:80]}")
         click.echo(f"  id: {result.memory.id}")
-        click.echo(f"  supersedes {result.superseded_id} (tombstoned, restorable for 7 days)")
+        click.echo(f"  supersedes {result.superseded_id} (in Trash, restorable while the new memory exists)")
     else:
         click.echo(f"Remembered ({memory_type}): {content[:80]}")
         click.echo(f"  id: {result.memory.id}")
@@ -464,6 +464,12 @@ def forget(memory_id: str, yes: bool):
     engine = _get_engine()
     mem = engine.get(memory_id)
     if mem is None:
+        from poppy.tombstones import TombstoneStore
+
+        # A replaced memory stays in Trash until someone forgets it here.
+        trashed = TombstoneStore(_get_poppy_dir() / "memories.db").get(memory_id)
+        mem = trashed.memory if trashed is not None and trashed.superseded_by is not None else None
+    if mem is None:
         raise click.ClickException(f"memory not found: {memory_id}")
 
     if not yes:
@@ -486,7 +492,7 @@ def forget(memory_id: str, yes: bool):
 @cli.command()
 @click.argument("memory_id")
 def restore(memory_id: str):
-    """Restore a memory from Trash within 7 days."""
+    """Restore a memory from Trash: within 7 days, or any time if it was replaced."""
     from poppy.write_flow import restore as _restore
 
     engine = _get_engine()

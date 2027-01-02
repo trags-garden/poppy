@@ -1084,13 +1084,17 @@ def _apply_pulled_row(
         elif local_live is not None and local_live.updated_at > incoming.updated_at:  # type: ignore[attr-defined]
             return "stale"
         kept_at = None
-        if superseded_by is None:
+        if superseded_by is None or incoming.content == WIPED_CONTENT:  # type: ignore[attr-defined]
             # The memory goes either way. This decides whose text Trash holds.
             if local_live is not None:
                 if _only_copy_is_here(local_live, incoming, pulled_version):  # type: ignore[arg-type]
                     incoming, kept_at = local_live, datetime.now(timezone.utc)
             elif existing_record is not None and existing_record.kept_at is not None:
                 incoming, kept_at = existing_record.memory, existing_record.kept_at
+            elif existing_record is not None and superseded_by is not None and not existing_record.wiped:
+                # The server wipes its copy after a while. This device keeps a
+                # replaced memory for longer, so its text stays.
+                incoming, kept_at = existing_record.memory, datetime.now(timezone.utc)
         if dry_run:
             tombstone_preview[incoming.id] = Tombstone(  # type: ignore[attr-defined]
                 memory=incoming,  # type: ignore[arg-type]

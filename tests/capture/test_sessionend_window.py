@@ -205,6 +205,8 @@ def test_last_turns_after_a_periodic_capture_are_stored_once(
     prompts = []
 
     def extract(prompt, **kwargs):
+        if "OLDER memories" in prompt:
+            return []
         prompts.append(prompt)
         return [{"type": "fact", "content": facts[len(prompts) - 1]}]
 

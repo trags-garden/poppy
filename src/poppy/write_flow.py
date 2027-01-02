@@ -209,10 +209,16 @@ def forget(
     poppy_dir: Path,
     memory_id: str,
     *,
+    replaced_by: str | None = None,
     reader: RetrievalEngine | None = None,
     tombstones: "TombstoneStore | None" = None,
 ) -> ForgetResult:
     """Tombstone-then-delete a memory, then trigger autosync on success.
+
+    ``replaced_by`` names the saved memory that takes its place: the old one then
+    stays restorable for as long as that one exists. ``KeyError`` when there is no
+    such memory. Forgetting a memory that was already replaced starts the normal
+    7-day window, so a person can get rid of it.
 
     The tombstone makes the delete durable (restorable for the 7-day window) AND
     propagates via sync: push only sends deletions it finds as tombstones, so a
@@ -235,22 +241,30 @@ def forget(
     # pull take. Interleaved, the two flows destroy the memory: forget reads the
     # live row and writes its tombstone, restore sees both and clears that
     # tombstone as stale, then forget deletes the row — no memory, no tombstone.
+    if replaced_by == memory_id:
+        raise ValueError("a memory cannot replace itself")
     with write_gate(poppy_dir):
+        if replaced_by is not None and reader.get(replaced_by) is None:
+            raise KeyError(f"memory not found: {replaced_by}")
         mem = reader.get(memory_id)
         if mem is None:
             existing = store.get(memory_id)
-            result = ForgetResult(
-                deleted=False,
-                tombstoned=False,
-                memory=None,
-                tombstone=existing,
-                already_tombstoned=existing is not None,
-            )
+            if existing is not None and existing.superseded_by is not None and replaced_by is None:
+                ts = store.add(existing.memory)
+                result = ForgetResult(deleted=True, tombstoned=True, memory=existing.memory, tombstone=ts)
+            else:
+                result = ForgetResult(
+                    deleted=False,
+                    tombstoned=False,
+                    memory=None,
+                    tombstone=existing,
+                    already_tombstoned=existing is not None,
+                )
 
         else:
             # Snapshot the memory before the live row goes. Push checks the
             # per-ID remote provenance recorded by uploads, pulls, or upgrade.
-            ts = store.add(mem)
+            ts = store.add(mem, superseded_by=replaced_by)
             deleted = engine.delete(memory_id)
             result = ForgetResult(deleted=deleted, tombstoned=True, memory=mem, tombstone=ts)
 

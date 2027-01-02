@@ -1,8 +1,8 @@
 """Memory lifecycle helpers: TTL parsing, edit, supersede.
 
 These compose the RetrievalEngine ABC with the UI's TombstoneStore so supersede
-soft-deletes the old memory through the same 7-day undo window as a manual
-delete. CLI and MCP both call into here so the behavior stays identical.
+moves the old memory to Trash, where it stays restorable while its replacement
+exists. CLI and MCP both call into here so the behavior stays identical.
 """
 
 from __future__ import annotations
@@ -280,8 +280,8 @@ def supersede_memory(
 ) -> SupersedeResult:
     """Tombstone the old memory and ingest the new, linking them via related_to.
 
-    The tombstone makes supersede reversible for the standard 7-day window —
-    `poppy ui` or `poppy restore` can bring the old back.
+    The tombstone makes supersede reversible: `poppy ui` or `poppy restore` can
+    bring the old back for as long as the new one exists.
     """
     from poppy.db import write_gate
 
