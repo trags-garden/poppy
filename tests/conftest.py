@@ -49,6 +49,8 @@ def _isolate_poppy_env(tmp_path_factory: pytest.TempPathFactory, monkeypatch: py
     poppy_dir = tmp_path_factory.mktemp("poppy-dir")
     monkeypatch.setenv("POPPY_DIR", str(poppy_dir))
     monkeypatch.setenv("POPPY_TELEMETRY_OFF", "1")
+    # A real sync worker is a detached process that outlives the test.
+    monkeypatch.setenv("POPPY_AUTOSYNC_DISABLE", "1")
     monkeypatch.delenv("POPPY_TELEMETRY_HOST", raising=False)
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_PLUGIN_CACHE_DIR", raising=False)
@@ -119,6 +121,9 @@ def _isolate_keychain(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.delenv("POPPY_DB_KEY", raising=False)
     monkeypatch.delenv("POPPY_TRAGS_API_KEY", raising=False)
+    # The swap below only covers this process. Commands a test starts inherit this
+    # instead, and Poppy treats the "fail" backend as having no keychain.
+    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "keyring.backends.fail.Keyring")
     # The keychain read of an API key is cached per process; clear it so a value
     # cached in one test can never leak into the next.
     from poppy.config import _reset_key_cache
