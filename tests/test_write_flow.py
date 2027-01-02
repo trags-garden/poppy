@@ -585,3 +585,31 @@ def test_forget_and_restore_cannot_interleave(engine, tmp_path):
     assert live is not None
     assert live.content == "contended"
     assert out.memory is not None
+
+
+# ---------- redact ----------
+
+# Joined here so secret scanners do not take the test value for a real key.
+_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"
+
+
+def test_remember_keeps_typed_text_unless_asked_to_redact(engine, tmp_path):
+    typed = remember(engine, tmp_path, content=f"key is {_KEY}")
+    masked = remember(engine, tmp_path, content=f"key is {_KEY}", redact=True)
+
+    assert engine.get(typed.memory.id).content == f"key is {_KEY}"
+    assert typed.redacted is False
+    assert engine.get(masked.memory.id).content == "key is [REDACTED]"
+    assert masked.redacted is True
+
+
+def test_redact_runs_before_the_conflict_check_sends_text_to_a_model(engine, tmp_path, monkeypatch):
+    checked = []
+    monkeypatch.setattr(
+        "poppy.capture.reconciler.detect_conflicts", lambda engine, memory, **kw: checked.append(memory.content) or []
+    )
+
+    result = remember(engine, tmp_path, content=f"key is {_KEY}", check_conflicts=True, redact=True)
+
+    assert checked == ["key is [REDACTED]"]
+    assert result.redacted is True

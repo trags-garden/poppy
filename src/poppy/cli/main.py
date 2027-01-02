@@ -235,6 +235,7 @@ def _update_notice_epilogue(ctx: click.Context, result):
     is_flag=True,
     help="If a high-confidence conflict is found, supersede it instead of plain ingest",
 )
+@click.option("--redact", is_flag=True, help="Mask secrets such as keys and passwords before saving.")
 def remember(
     content: str,
     memory_type: str,
@@ -244,6 +245,7 @@ def remember(
     supersedes: str | None,
     check_conflicts: bool,
     auto_supersede: bool,
+    redact: bool,
 ):
     """Store a memory."""
     from poppy.lifecycle import resolve_expiry
@@ -270,6 +272,7 @@ def remember(
             check_conflicts=check_conflicts,
             auto_supersede=auto_supersede,
             source="manual",
+            redact=redact,
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -291,6 +294,8 @@ def remember(
                 click.echo(f"    {c.memory.content[:80]}")
         return
 
+    # The saved text, not the argument: with --redact they can differ.
+    content = result.memory.content
     if result.superseded_id:
         picked = next((c for c in result.conflicts if c.memory.id == result.superseded_id), None)
         if picked is not None:
@@ -309,6 +314,9 @@ def remember(
         for c in result.conflicts[:3]:
             click.echo(f"    {c.memory.id}  conf={c.confidence:.2f}  {c.memory.content[:60]}")
         click.echo("  Re-run with --auto-supersede or `poppy remember --supersedes <id>`.")
+
+    if result.redacted:
+        click.echo("  A secret in the text was saved as [REDACTED].")
 
     if result.memory.expires_at is not None:
         click.echo(f"  expires at {result.memory.expires_at.isoformat()}")

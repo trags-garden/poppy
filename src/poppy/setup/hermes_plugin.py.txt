@@ -381,7 +381,7 @@ class PoppyMemoryProvider(MemoryProvider):
         def _write():
             try:
                 memory_type = "preference" if target == "user" else "fact"
-                cmd = ["remember", "--type", memory_type]
+                cmd = ["remember", "--redact", "--type", memory_type]
                 if self._project:
                     cmd.extend(["--project", self._project])
                 cmd.extend(["--", content[:5000]])
@@ -447,7 +447,7 @@ class PoppyMemoryProvider(MemoryProvider):
         memory_type = args.get("memory_type", "fact")
         if memory_type not in ("fact", "decision", "preference", "lesson"):
             memory_type = "fact"
-        cmd = ["remember", "--type", memory_type]
+        cmd = ["remember", "--redact", "--type", memory_type]
         project = str(args.get("project") or "").strip() or self._project
         if project:
             cmd.extend(["--project", project])

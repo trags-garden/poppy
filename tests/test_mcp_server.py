@@ -1034,3 +1034,43 @@ async def test_an_empty_search_says_how_to_look_in_other_projects(tmp_path, tool
     text = await _call(server, tool, arguments)
 
     assert "'client-b'" in text and "all_projects" in text
+
+
+# Joined here so secret scanners do not take the test values for real keys.
+_AWS_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"
+
+
+@pytest.mark.asyncio
+async def test_agent_saves_and_edits_are_redacted_and_say_so(tmp_path):
+    from poppy.config import load_config, save_config
+
+    cfg = load_config(tmp_path)
+    cfg.redaction_literals = ["company-secret"]
+    save_config(cfg)
+    engine = SeedEngine(db_path=tmp_path / "memories.db")
+    mcp = create_mcp_server(tmp_path, engine=engine)
+
+    async with create_connected_server_and_client_session(mcp) as client:
+
+        async def call(tool, **args):
+            result = await client.call_tool(tool, args)
+            assert not result.isError
+            return result.content[0].text
+
+        saved = await call("remember", content=f"deploy with {_AWS_KEY} and company-secret")
+        plain = await call("remember", content="deploy on Fridays")
+        plain_id = plain.split()[1]
+        edited = await call("edit", id=plain_id, content=f"deploy with {_AWS_KEY}")
+        retyped = await call("edit", id=plain_id, memory_type="decision")
+        session = await call("consolidate", session_summary="set up deploys", facts=[f"key {_AWS_KEY}", "uses S3"])
+
+    assert all("[REDACTED]" in text for text in (saved, edited, session))
+    assert not any("[REDACTED]" in text for text in (plain, retyped))
+    contents = {m.content for m in engine.list_all()}
+    assert contents == {
+        "deploy with [REDACTED] and [REDACTED]",
+        "deploy with [REDACTED]",
+        "set up deploys",
+        "key [REDACTED]",
+        "uses S3",
+    }

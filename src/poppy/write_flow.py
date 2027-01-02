@@ -77,7 +77,8 @@ class RememberResult:
     conflicts (empty unless detection ran). ``superseded_id`` is the id of the
     memory that was tombstoned, if this write superseded one. ``conflict_error``
     carries a human message when conflict detection raised or was skipped — the
-    write still proceeds, mirroring the pre-extraction behavior.
+    write still proceeds, mirroring the pre-extraction behavior. ``redacted`` is
+    whether a secret in the content was masked before anything else saw it.
     """
 
     memory: Memory | None
@@ -86,6 +87,7 @@ class RememberResult:
     conflicts: list["Conflict"] = field(default_factory=list)
     superseded_id: str | None = None
     conflict_error: str | None = None
+    redacted: bool = False
 
 
 def remember(
@@ -104,12 +106,17 @@ def remember(
     source: str = "manual",
     now: datetime | None = None,
     cfg: "PoppyConfig | None" = None,
+    redact: bool = False,
 ) -> RememberResult:
     """Run the complete remember flow: build → conflict-resolve → write → sync.
 
     Raises ``ValueError`` on empty content or an invalid TTL and ``KeyError``
     when an explicit ``supersedes`` target does not exist — adapters translate
     both into their own error contract.
+
+    ``redact`` masks secrets in ``content`` first, so neither the store, sync nor
+    the model behind the conflict check gets them. Set it when an agent wrote the
+    text. What a person types is stored as typed.
     """
     from poppy.config import load_config
     from poppy.lifecycle import resolve_expiry, supersede_memory
@@ -119,6 +126,14 @@ def remember(
 
     now = now or datetime.now(timezone.utc)
     expiry = resolve_expiry(ttl, expires_at, now=now)
+
+    cfg = cfg if cfg is not None else load_config(poppy_dir)
+    redacted = False
+    if redact:
+        from poppy.capture.redaction import redactor
+
+        masked = redactor(cfg)(content)
+        content, redacted = masked, masked != content
 
     memory = Memory(
         id=make_memory_id(),
@@ -133,7 +148,6 @@ def remember(
         expires_at=expiry,
     )
 
-    cfg = cfg if cfg is not None else load_config(poppy_dir)
     if check_conflicts:
         mode = "check"
     elif auto_supersede:
@@ -164,7 +178,14 @@ def remember(
         # Dry run: never write, whether or not an explicit supersedes was passed.
         # "check" means check — tombstoning a supersede target during a
         # "conflict check" would be a silent, destructive misreport.
-        return RememberResult(memory=None, wrote=False, mode=mode, conflicts=conflicts, conflict_error=conflict_error)
+        return RememberResult(
+            memory=None,
+            wrote=False,
+            mode=mode,
+            conflicts=conflicts,
+            conflict_error=conflict_error,
+            redacted=redacted,
+        )
 
     superseded_id: str | None = None
     if supersedes:
@@ -183,6 +204,7 @@ def remember(
         conflicts=conflicts,
         superseded_id=superseded_id,
         conflict_error=conflict_error,
+        redacted=redacted,
     )
 
 
