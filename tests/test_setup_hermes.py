@@ -348,7 +348,7 @@ def test_plugin_remember_tool_runs_poppy_remember(plugin) -> None:
     result = provider.handle_tool_call(
         "poppy_remember", {"content": "use uv", "memory_type": "decision", "project": "web"}
     )
-    assert calls == [["remember", "--type", "decision", "--project", "web", "--", "use uv"]]
+    assert calls == [["remember", "--redact", "--type", "decision", "--project", "web", "--", "use uv"]]
     assert json.loads(result) == {"result": "ok"}
 
 
@@ -376,7 +376,7 @@ def test_plugin_passes_dash_prefixed_memory_after_separator(plugin) -> None:
 
     provider.handle_tool_call("poppy_remember", {"content": content})
 
-    assert calls == [["remember", "--type", "fact", "--", content]]
+    assert calls == [["remember", "--redact", "--type", "fact", "--", content]]
 
 
 def test_plugin_prefetch_passes_dash_prefixed_query_after_separator(plugin) -> None:
@@ -399,7 +399,7 @@ def test_plugin_mirrored_write_passes_dash_prefixed_content_after_separator(plug
         if thread.name == "poppy-memwrite":
             thread.join(timeout=5)
 
-    assert calls == [["remember", "--type", "fact", "--", content]]
+    assert calls == [["remember", "--redact", "--type", "fact", "--", content]]
 
 
 @pytest.mark.parametrize(

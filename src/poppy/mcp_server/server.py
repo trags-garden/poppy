@@ -47,6 +47,9 @@ MAX_RECALL_LIMIT = 50
 MAX_RECALL_FULL_IDS = 100
 CONTEXT_CONTENT_BUDGET = 500
 
+# Told to the agent so it knows the saved text differs from what it sent.
+REDACTED_NOTE = "\n  A secret in the text was saved as [REDACTED]."
+
 
 def _clamp_limit(limit: int) -> int:
     """Bound a caller-supplied result count to [1, MAX_RECALL_LIMIT]."""
@@ -163,6 +166,7 @@ class PoppyMcpServer:
                 check_conflicts=check_conflicts,
                 auto_supersede=auto_supersede,
                 source=resolved_source,
+                redact=True,
             )
         except ValueError as exc:
             return {"error": _parameter_error(exc)}
@@ -178,6 +182,8 @@ class PoppyMcpServer:
             out = {"id": result.memory.id, "supersedes": result.superseded_id, "tombstoned": True}
         else:
             out = {"id": result.memory.id}
+        if result.redacted:
+            out["redacted"] = True
         if conflicts_payload:
             out["conflicts"] = conflicts_payload
         return out
@@ -193,8 +199,14 @@ class PoppyMcpServer:
         expires_at: str | None = None,
         clear_expiry: bool = False,
     ) -> dict:
+        from poppy.capture.redaction import redactor
+        from poppy.config import load_config
         from poppy.lifecycle import edit_memory
 
+        redacted = False
+        if content is not None:
+            masked = redactor(load_config(self._poppy_dir))(content)
+            content, redacted = masked, masked != content
         try:
             if memory_type is not None:
                 _validate_memory_type(memory_type)
@@ -222,11 +234,14 @@ class PoppyMcpServer:
             from poppy.sync.auto import trigger as _trigger_autosync
 
             _trigger_autosync(self._poppy_dir)
-        return {
+        out = {
             "id": result.memory.id,
             "changed": result.changed,
             "expires_at": result.memory.expires_at.isoformat() if result.memory.expires_at else None,
         }
+        if redacted:
+            out["redacted"] = True
+        return out
 
     async def handle_recall(
         self,
@@ -390,15 +405,18 @@ class PoppyMcpServer:
             if not fact.strip():
                 return {"error": f"facts[{index}] must not be empty or whitespace-only"}
         memory_ids = []
+        redacted = False
         if session_summary:
             r = await self.handle_remember(
                 content=session_summary, memory_type="summary", project=project, source=source
             )
             memory_ids.append(r["id"])
+            redacted = "redacted" in r
         for fact in facts:
             r = await self.handle_remember(content=fact, memory_type="fact", project=project, source=source)
             memory_ids.append(r["id"])
-        return {"memory_ids": memory_ids}
+            redacted = redacted or "redacted" in r
+        return {"memory_ids": memory_ids, "redacted": True} if redacted else {"memory_ids": memory_ids}
 
     async def handle_context(
         self, project: str | None = None, limit: int = 20, current_project: str | None = None
@@ -535,6 +553,8 @@ def create_mcp_server(
         elif cs:
             tail = "; ".join(f"{c['id']}@{c.get('confidence', 0):.2f}" for c in cs[:3])
             base += f"\n  ⚠ may supersede: {tail}"
+        if result.get("redacted"):
+            base += REDACTED_NOTE
         return base
 
     @mcp.tool()
@@ -579,6 +599,8 @@ def create_mcp_server(
         msg = f"Updated {id}"
         if result.get("expires_at"):
             msg += f" (expires {result['expires_at']})"
+        if result.get("redacted"):
+            msg += REDACTED_NOTE
         return msg
 
     @mcp.tool()
@@ -698,7 +720,8 @@ def create_mcp_server(
         )
         if "error" in result:
             raise ToolError(result["error"])
-        return f"Stored {len(result['memory_ids'])} memories from session."
+        stored = f"Stored {len(result['memory_ids'])} memories from session."
+        return stored + REDACTED_NOTE if result.get("redacted") else stored
 
     @mcp.tool()
     async def context(ctx: Context, project: str | None = None, limit: int = 20, all_projects: bool = False) -> str:

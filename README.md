@@ -386,6 +386,9 @@ compaction, and the end of a Hermes chat):
 2. **In each memory that model returns, before it is saved.** The raw value
    never reaches the store, the capture journal, or Trags sync.
 
+Memories an agent saves or edits itself, through the MCP tools or the Hermes
+plugin, are masked the same way before they are saved, and the agent is told.
+
 Masked today: private-key blocks (`-----BEGIN ... PRIVATE KEY-----`),
 passwords in connection-string URLs, `Bearer` tokens, AWS access key ids
 (`AKIA...` / `ASIA...`), OpenAI-style `sk-` keys, and GitHub tokens
@@ -406,9 +409,9 @@ poppy redaction remove "company-specific-secret"
 poppy redaction remove --env INTERNAL_API_TOKEN
 ```
 
-Literal entries are case-sensitive and match anywhere in the chat text and in captured memories.
+Literal entries are case-sensitive and match anywhere in the chat text and in saved memories.
 Environment-variable entries look up the variable's current value when Poppy
-redacts a capture; `poppy redaction list` shows only the variable name, never
+masks a text; `poppy redaction list` shows only the variable name, never
 its value. Configured literals are secrets themselves, so `list` hides their
 values too unless you pass `--show`. Literals and resolved environment values
 must be at least four characters long. The six built-in pattern families always stay on, and custom
@@ -418,8 +421,9 @@ This is a deliberately narrow deny-list of high-signal shapes, not a
 general secret scanner: it will not catch every credential your session
 touches, so treat it as a safety net rather than a guarantee. If a repo
 is sensitive enough that this matters, turn capture off for that project
-(above). Redaction applies to automatic capture only; a memory you write
-yourself with `poppy remember` is stored exactly as you typed it.
+(above). A memory you write yourself with `poppy remember` is stored exactly as
+you typed it, unless you pass `--redact`. An agent that runs that command in a
+shell needs the option too.
 
 What is stored, all locally under `~/.poppy/`:
 
@@ -468,7 +472,7 @@ wait, and `poppy doctor` reports missing or outdated embeddings.
 
 | Command | Flags | What it does |
 |---|---|---|
-| `poppy remember CONTENT` | `--type`, `--project`, `--ttl`, `--expires-at`, `--supersedes`, `--check-conflicts`, `--auto-supersede` | Store a memory; rejects empty or whitespace-only content. |
+| `poppy remember CONTENT` | `--type`, `--project`, `--ttl`, `--expires-at`, `--supersedes`, `--check-conflicts`, `--auto-supersede`, `--redact` | Store a memory; rejects empty or whitespace-only content. |
 | `poppy recall QUERY` | `--project`, `--type`, `--since`, `--limit`, `--json`, `--include-expired` | Search memories, ranked by relevance to the query. |
 | `poppy list` | `--project`, `--type`, `--since`, `--limit`, `--json`, `--include-expired` | List all memories, newest first. |
 | `poppy edit MEMORY_ID` | `--content`, `--type`, `--project`, `--no-project`, `--ttl`, `--expires-at`, `--no-expiry` | Edit a memory in place. |

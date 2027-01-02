@@ -3245,3 +3245,17 @@ def test_main_renders_expected_command_error_cleanly(monkeypatch, capsys, comman
     assert captured.out == ""
     assert captured.err == f"poppy: {message}\n"
     assert "Traceback" not in captured.err
+
+
+def test_remember_redact_masks_the_secret_in_store_and_output(tmp_path):
+    # Joined here so secret scanners do not take the test value for a real key.
+    key = "AKIA" + "ABCDEFGHIJKLMNOP"
+    env = {"POPPY_DIR": str(tmp_path), "POPPY_ENGINE": "seed", "POPPY_TELEMETRY_OFF": "1"}
+
+    result = CliRunner().invoke(cli, ["remember", "--redact", f"key is {key}"], env=env)
+    listed = CliRunner().invoke(cli, ["list"], env=env)
+
+    assert result.exit_code == 0, result.output
+    assert "saved as [REDACTED]" in result.output
+    assert "key is [REDACTED]" in listed.output
+    assert key not in result.output + listed.output

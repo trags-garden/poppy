@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Secrets in memories an agent saves or edits itself are now masked.** Before, only automatic capture did this, so a key or password an agent put in a memory was saved as written, and uploaded with sync on. This covers the MCP tools and the Hermes plugin; run `poppy setup hermes-agent` again to get it there. `poppy remember` still stores what you type, unless you pass the new `--redact`. Memories saved earlier are not changed.
 - **The last few messages of a session are no longer lost.** Automatic capture skipped up to three messages that were left when a Claude Code or Cursor session, or a Hermes chat it had already read a part of, ended. This can add one request to the extraction model per session.
 - Search now finds a memory by its exact words even when hundreds of expired, older or differently typed memories match them better. Memories that score the same also come back in the same order every time.
 - A first sync of more than 120 memories now finishes by itself. Poppy waits when Trags asks it to slow down, instead of stopping until the next saved memory.
