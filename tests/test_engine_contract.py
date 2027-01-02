@@ -1,3 +1,6 @@
+import os
+import subprocess
+import sys
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
@@ -104,3 +107,74 @@ def test_current_project_filter_keeps_other_projects_out(tmp_path, engine_kind):
     expected = {"everywhere", "client-b", "old-worktree"}
     assert {r.memory.id for r in engine.retrieve("python", filters=filters)} == expected
     assert {m.id for m in engine.list_all(filters=filters)} == expected
+
+
+@pytest.mark.parametrize("excluded_by", ["project", "memory_type", "expiry", "since", "min_confidence"])
+def test_keyword_matches_survive_many_better_matches_outside_the_filter(tmp_path, monkeypatch, excluded_by):
+    """Rows the filters remove must not use up the keyword search's row limit."""
+    monkeypatch.setattr("poppy.engine._hybrid.FIRST_STAGE_K", 4)
+    engine = BloomEngine(
+        db_path=tmp_path / "memories.db", bi_encoder=_FakeBiEncoder(), cross_encoder=_FakeCrossEncoder()
+    )
+    now = datetime.now(timezone.utc)
+    filters = {
+        "project": Filters(project="mine"),
+        "memory_type": Filters(memory_type="decision"),
+        "expiry": None,
+        "since": Filters(since=now),
+        "min_confidence": Filters(min_confidence=0.8),
+    }[excluded_by]
+    noisy = {
+        "project": {"project": "other"},
+        "memory_type": {},
+        "expiry": {"expires_at": now - timedelta(days=1)},
+        "since": {"created_at": now - timedelta(days=1)},
+        "min_confidence": {"confidence": 0.5},
+    }[excluded_by]
+    for i in range(50):
+        engine.ingest(replace(_memory(f"noisy{i}", "zephyr zephyr zephyr"), **noisy))
+    wanted = {"project": "mine", "memory_type": "decision", "created_at": now}
+    engine.ingest(replace(_memory("wanted", "zephyr " + "padding " * 50), **wanted))
+    # Only the keyword search can find it.
+    engine._conn.execute("DELETE FROM memory_embeddings WHERE id = 'wanted'")
+    engine._conn.commit()
+
+    assert [r.memory.id for r in engine.retrieve("zephyr", filters=filters)] == ["wanted"]
+
+
+def test_equal_scores_keep_one_order_across_processes(tmp_path):
+    """Fused scores often tie, and string hashes differ in every process."""
+    db_path = tmp_path / "memories.db"
+    engine = BloomEngine(db_path=db_path, bi_encoder=_FakeBiEncoder(), cross_encoder=_FakeCrossEncoder())
+    for i in range(12):
+        engine.ingest(_memory(f"m{i:02}", f"zephyr {i:02}"))
+    # Six memories only the keyword search finds, and six only the vectors find,
+    # so each keyword rank ties with the same vector rank.
+    engine._conn.execute("DELETE FROM memory_embeddings WHERE id < 'm06'")
+    engine._conn.execute("DELETE FROM memory_fts WHERE id >= 'm06'")
+    engine._conn.commit()
+    script = """
+import sys
+import numpy as np
+from test_engine_bloom import _FakeBiEncoder, _FakeCrossEncoder
+from poppy.engine.bloom import BloomEngine
+engine = BloomEngine(db_path=sys.argv[1], bi_encoder=_FakeBiEncoder(), cross_encoder=_FakeCrossEncoder())
+# A fixed vector: the fake encoder's own depend on the hash seed.
+query_emb = np.arange(len(engine._embed("zephyr")), dtype=np.float32)
+found = engine._hybrid_retrieve("zephyr", None, k=7, query_emb=query_emb)
+print(" ".join(r.memory.id for r in found))
+"""
+    path = os.pathsep.join([os.path.dirname(__file__), *sys.path])
+    runs = [
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(db_path)],
+            env={**os.environ, "PYTHONHASHSEED": str(seed), "PYTHONPATH": path},
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        for seed in range(8)
+    ]
+    orders = {run.communicate(timeout=60)[0].strip() for run in runs}
+
+    assert len(orders) == 1
+    assert len(orders.pop().split()) == 7

@@ -478,7 +478,11 @@ class HybridEngine(RetrievalEngine):
         # In the queries, not in _passes_filters: in a large store, other
         # projects' matches could otherwise use up the whole LIMIT.
         clauses, params = filters.project_sql("m") if filters else ([], [])
-        if fts_query:
+        if filters and filters.memory_type:
+            clauses.append("m.memory_type = ?")
+            params.append(filters.memory_type)
+        fts_limit = k * 5
+        while fts_query:
             try:
                 fts_rows = self._conn.execute(
                     f"""SELECT m.*, rank FROM memory_fts fts
@@ -486,21 +490,27 @@ class HybridEngine(RetrievalEngine):
                        WHERE {" AND ".join(["memory_fts MATCH ?", *clauses])}
                        ORDER BY rank
                        LIMIT ?""",
-                    (fts_query, *params, k * 5),
+                    (fts_query, *params, fts_limit),
                 ).fetchall()
             except Exception as exc:
                 # Only FTS syntax errors mean the query cannot match anything.
                 if type(exc).__name__ != "OperationalError" or not str(exc).startswith("fts5:"):
                     raise
                 fts_rows = []
-            for rank_pos, row in enumerate(fts_rows):
+            fts_ranks = {}
+            for row in fts_rows:
                 try:
                     mem = self._row_to_memory_enriched(row)
                 except InvalidTimestampError:
                     logger.debug("Skipping memory %s with an unreadable timestamp", row["id"], exc_info=True)
                     continue
                 if self._passes_filters(mem, filters):
-                    fts_ranks[row["id"]] = rank_pos
+                    fts_ranks[row["id"]] = len(fts_ranks)
+            # Expiry, age and confidence are checked above, after the LIMIT, so
+            # read further when they removed too many of the best matches.
+            if len(fts_ranks) >= k or len(fts_rows) < fts_limit:
+                break
+            fts_limit *= 2
 
         # Embedding-channel filter on engine fingerprint. Rows from another
         # engine's model are excluded from RRF here and only contribute via
@@ -544,7 +554,8 @@ class HybridEngine(RetrievalEngine):
                     if r:
                         row_map[mid] = r
 
-        sorted_ids = sorted(rrf_scores.keys(), key=lambda x: rrf_scores[x], reverse=True)[:k]
+        # all_ids is a set, so equal scores need a fixed order of their own.
+        sorted_ids = sorted(rrf_scores, key=lambda mid: (-rrf_scores[mid], mid))[:k]
         results = []
         for mid in sorted_ids:
             row = row_map.get(mid)
