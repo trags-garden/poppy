@@ -16,6 +16,8 @@ from __future__ import annotations
 import datetime
 from pathlib import Path
 
+from poppy.models import shorten
+
 # Window sizing. `recall` already caps the result count via its `limit`
 # argument; this bounds how much of each memory's content spends the context
 # budget. A memory longer than this is truncated with an ellipsis.
@@ -121,7 +123,9 @@ def _format_memory_line(m: dict, *, char_budget: int) -> str:
     score_str = f"score {score:.3f}" if isinstance(score, (int, float)) else "score n/a"
     markers = m.get("markers") or []
     marker_str = f" ⚠ {', '.join(markers)}" if markers else ""
-    content = _truncate(m.get("content", ""), char_budget)
+    content = m.get("content", "")
+    if char_budget > 0:
+        content = shorten(content, char_budget)
     return f"- [{m.get('memory_type')}]{marker_str} ({date}, {score_str}) {content} (id: {m.get('id')})"
 
 
@@ -129,9 +133,3 @@ def _date_only(iso: str | None) -> str:
     if not iso:
         return "unknown date"
     return iso[:10]
-
-
-def _truncate(text: str, budget: int) -> str:
-    if budget > 0 and len(text) > budget:
-        return text[: budget - 1].rstrip() + "…"
-    return text

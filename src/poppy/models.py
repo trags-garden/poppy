@@ -1,3 +1,4 @@
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -25,6 +26,23 @@ def renderable_memory_fields(memory_type: str | None, content: str) -> tuple[str
     """Return normalized fields safe to render as a single memory bullet."""
     flattened_type = " ".join(memory_type.split()) if memory_type is not None else None
     return normalize_memory_type(flattened_type), " ".join(content.split())
+
+
+def shorten(text: str, limit: int) -> str:
+    """Cut ``text`` to at most ``limit`` characters, ending in ``…``, between words.
+
+    Half a number, path or identifier still reads as a real one: port 54321 cut
+    to "54…" is a different port. So a word that does not fit is left out whole,
+    even when it is the only one. Chinese, Japanese and Korean text has few or no
+    spaces, so it can be cut next to any of its characters.
+    """
+    if len(text) <= limit:
+        return text
+    for cut in range(limit - 1, 0, -1):
+        around = text[cut - 1 : cut + 1]
+        if any(c.isspace() or unicodedata.east_asian_width(c) in "WF" for c in around):
+            return text[:cut].rstrip() + "…"
+    return "…"
 
 
 @dataclass

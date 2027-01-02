@@ -1034,3 +1034,32 @@ async def test_an_empty_search_says_how_to_look_in_other_projects(tmp_path, tool
     text = await _call(server, tool, arguments)
 
     assert "'client-b'" in text and "all_projects" in text
+
+
+def test_assemble_recall_context_leaves_out_a_number_that_does_not_fit():
+    from poppy.models import shorten
+
+    text = "the service listens on port 54321 in every environment"
+    memory = {"id": "mem_a", "content": text, "memory_type": "fact", "created_at": None, "score": 0.5}
+    end = text.index("54321") + len("54321")
+    for budget in range(end - 3, end + 1):
+        out = assemble_recall_context([memory], char_budget=budget)
+        assert "listens on port… (id" in out
+    assert "port 54321… (id" in assemble_recall_context([memory], char_budget=end + 1)
+    assert shorten(text, len(text)) == text
+
+
+@pytest.mark.asyncio
+async def test_recall_index_snippet_leaves_out_a_number_that_does_not_fit(server):
+    await server.handle_remember(content="zephyr " * 16 + "port 54321 in every environment")
+
+    result = await server.handle_recall_index(query="zephyr")
+
+    assert result["results"][0]["snippet"].endswith("zephyr port…")
+
+
+def test_shorten_keeps_text_without_spaces():
+    from poppy.models import shorten
+
+    assert shorten("数据库监听端口" * 10, 20) == ("数据库监听端口" * 10)[:19] + "…"
+    assert shorten("监听端口54321", 8) == "监听端口…"
