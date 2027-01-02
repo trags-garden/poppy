@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2027-01-02
+
 ### Added
 
 - A `daily_use` telemetry event, for people who turned telemetry on. It records, at most once a day each, that memories were saved and that memories were given back, including through MCP lookups, automatic capture and hooks. It carries two fixed values and never any content. The README lists it with the other events.
